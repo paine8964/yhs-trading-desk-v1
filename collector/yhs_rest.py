@@ -1,0 +1,382 @@
+"""Async Nightwatch REST client with rate limiting, concurrency locks, ETag, and retries."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from collector.config import CollectorConfig
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RestResult:
+    """Result envelope returned by YhsRestClient.request_json."""
+
+    data: dict[str, Any] | None
+    not_modified: bool = False
+    status_code: int = 200
+
+
+class AsyncRateLimiter:
+    """Sliding-window requests-per-minute limiter (<= 45 RPM)."""
+
+    def __init__(self, max_requests: int = 45, window_seconds: float = 60.0) -> None:
+        self._max_requests = max_requests
+        self._window_seconds = window_seconds
+        self._timestamps: deque[float] = deque()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                while (
+                    self._timestamps
+                    and (now - self._timestamps[0]) >= self._window_seconds
+                ):
+                    self._timestamps.popleft()
+                if len(self._timestamps) < self._max_requests:
+                    self._timestamps.append(now)
+                    return
+                sleep_for = self._window_seconds - (now - self._timestamps[0]) + 0.05
+            await asyncio.sleep(max(0.05, sleep_for))
+
+
+class YhsRestClient:
+    """Nightwatch v1 REST API client obeying account RPM, concurrency, ETag, and backoff rules."""
+
+    def __init__(
+        self,
+        config: CollectorConfig,
+        max_rpm: int = 45,
+        max_concurrency: int = 3,
+        timeout_sec: float = 30.0,
+    ) -> None:
+        self._config = config
+        self._rate_limiter = AsyncRateLimiter(max_requests=max_rpm, window_seconds=60.0)
+        self._semaphore = asyncio.Semaphore(max_concurrency)
+        self._flow_lock = asyncio.Lock()
+        self._etags: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
+        self._timeout = httpx.Timeout(timeout_sec)
+        self._client: httpx.AsyncClient | None = None
+        self.last_quota_remaining: int | None = None
+        self.last_ratelimit_remaining: int | None = None
+
+    async def __aenter__(self) -> YhsRestClient:
+        self._client = httpx.AsyncClient(
+            base_url=self._config.api_base_url,
+            timeout=self._timeout,
+            headers={"Accept": "application/json"},
+        )
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    def _require_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            raise RuntimeError("YhsRestClient must be used inside an async context manager.")
+        return self._client
+
+    def _update_quota_headers(self, response: httpx.Response) -> None:
+        rl = response.headers.get("X-RateLimit-Remaining")
+        qr = response.headers.get("X-Quota-Remaining")
+        if rl is not None and rl.isdigit():
+            self.last_ratelimit_remaining = int(rl)
+        if qr is not None and qr.isdigit():
+            self.last_quota_remaining = int(qr)
+
+    async def _execute_once(
+        self,
+        method: str,
+        path: str,
+        *,
+        api_key: str,
+        params: dict[str, Any] | None = None,
+        use_etag: bool = False,
+    ) -> httpx.Response:
+        client = self._require_client()
+        clean_params = {
+            k: str(v) for k, v in (params or {}).items() if v is not None
+        }
+        cache_key = (path, tuple(sorted(clean_params.items())))
+
+        headers = {"Authorization": f"Bearer {api_key}"}
+        if use_etag and cache_key in self._etags:
+            headers["If-None-Match"] = self._etags[cache_key]
+
+        is_flow_domain = path.startswith("/v1/flow/")
+
+        async def _send() -> httpx.Response:
+            await self._rate_limiter.acquire()
+            async with self._semaphore:
+                return await client.request(
+                    method, path, params=clean_params or None, headers=headers
+                )
+
+        if is_flow_domain:
+            async with self._flow_lock:
+                response = await _send()
+        else:
+            response = await _send()
+
+        self._update_quota_headers(response)
+        if use_etag and response.status_code == 200:
+            etag = response.headers.get("ETag")
+            if etag:
+                self._etags[cache_key] = etag
+        return response
+
+    async def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        use_etag: bool = False,
+        use_ws_key: bool = False,
+        max_retries: int = 8,
+    ) -> RestResult:
+        """Perform a resilient JSON request with 304, 202, 429, and 503 backoff."""
+        api_key = (
+            self._config.ws_api_key if use_ws_key else self._config.rest_api_key
+        )
+        if not api_key:
+            key_name = "YHS_WS_API_KEY" if use_ws_key else "YHS_REST_API_KEY"
+            raise ValueError(f"{key_name} is not configured.")
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = await self._execute_once(
+                    method,
+                    path,
+                    api_key=api_key,
+                    params=params,
+                    use_etag=use_etag,
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                wait_sec = min(2.0 * (2 ** (attempt - 1)), 30.0)
+                logger.warning(
+                    "REST transport error on %s %s (attempt %d/%d): %s; retrying in %.1fs",
+                    method,
+                    path,
+                    attempt,
+                    max_retries,
+                    exc,
+                    wait_sec,
+                )
+                if attempt == max_retries:
+                    raise
+                await asyncio.sleep(wait_sec)
+                continue
+
+            status = response.status_code
+            if status == 304:
+                return RestResult(data=None, not_modified=True, status_code=304)
+
+            if status == 200:
+                payload = response.json()
+                if (
+                    self.last_ratelimit_remaining is not None
+                    and self.last_ratelimit_remaining <= 5
+                ):
+                    logger.warning(
+                        "Low rate-limit headroom (%s remaining); throttling 2s",
+                        self.last_ratelimit_remaining,
+                    )
+                    await asyncio.sleep(2.0)
+                return RestResult(data=payload, not_modified=False, status_code=200)
+
+            if status in (202, 429, 503) or status >= 500:
+                wait_sec = self._compute_retry_wait(response, attempt)
+                logger.info(
+                    "REST %s %s returned %d (attempt %d/%d); waiting %.1fs",
+                    method,
+                    path,
+                    status,
+                    attempt,
+                    max_retries,
+                    wait_sec,
+                )
+                if attempt == max_retries:
+                    response.raise_for_status()
+                await asyncio.sleep(wait_sec)
+                continue
+
+            # Non-recoverable 4xx (e.g. 400, 401, 403, 404)
+            logger.error(
+                "REST %s %s failed with HTTP %d: %s",
+                method,
+                path,
+                status,
+                response.text[:300],
+            )
+            response.raise_for_status()
+
+        raise RuntimeError(f"Exhausted retries for {method} {path}")
+
+    @staticmethod
+    def _compute_retry_wait(response: httpx.Response, attempt: int) -> float:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(1.0, min(float(retry_after), 60.0))
+            except ValueError:
+                pass
+        try:
+            body = response.json()
+            for container in (body, body.get("data"), body.get("error"), body.get("_meta")):
+                if isinstance(container, dict) and "retry_after_seconds" in container:
+                    val = float(container["retry_after_seconds"])
+                    return max(1.0, min(val, 60.0))
+        except Exception:
+            pass
+        return min(2.0 * (1.5 ** (attempt - 1)), 30.0)
+
+    # ------------------------------------------------------------------
+    # Verified Nightwatch v1 endpoints
+    # ------------------------------------------------------------------
+
+    async def fetch_stream_token(self) -> dict[str, Any]:
+        """Exchange dedicated YHS_WS_API_KEY for a 10-min WebSocket stream token (0 units)."""
+        res = await self.request_json("POST", "/v1/stream/token", use_ws_key=True)
+        assert res.data is not None
+        return res.data["data"]
+
+    async def discover(self) -> dict[str, Any]:
+        """Call GET /v1/discover (0 units) using REST key."""
+        res = await self.request_json("GET", "/v1/discover")
+        assert res.data is not None
+        return res.data["data"]
+
+    async def get_dealer_gex_snapshot(self, ticker: str) -> RestResult:
+        return await self.request_json(
+            "GET",
+            f"/v1/derived/dealer-gex/{ticker}/snapshot",
+            use_etag=True,
+        )
+
+    async def get_dealer_heatmap_snapshot(self, ticker: str) -> RestResult:
+        return await self.request_json(
+            "GET",
+            f"/v1/derived/heatmap/{ticker}/snapshot",
+            use_etag=True,
+        )
+
+    async def get_expiry_breakdown(self, ticker: str) -> dict[str, Any]:
+        res = await self.request_json(
+            "GET",
+            f"/v1/options/expiry-breakdown/{ticker}",
+        )
+        assert res.data is not None
+        return res.data["data"]
+
+    async def get_chain_greeks(
+        self,
+        ticker: str,
+        expiration: str,
+        *,
+        model: str = "bs",
+        order: int | str = 2,
+        limit: int = 400,
+    ) -> dict[str, Any]:
+        """Fetch all pages of /v1/options/chain-greeks/{ticker} for one expiration."""
+        all_contracts: list[dict[str, Any]] = []
+        meta_snapshot: dict[str, Any] = {}
+        cursor: str | None = None
+
+        while True:
+            params: dict[str, Any] = {
+                "expiration": expiration,
+                "model": model,
+                "order": order,
+                "limit": limit,
+            }
+            if cursor:
+                params["cursor"] = cursor
+
+            res = await self.request_json(
+                "GET",
+                f"/v1/options/chain-greeks/{ticker}",
+                params=params,
+            )
+            assert res.data is not None
+            data = res.data.get("data", {})
+            if not meta_snapshot:
+                meta_snapshot = {
+                    k: v for k, v in data.items() if k != "contracts"
+                }
+            contracts = data.get("contracts") or []
+            all_contracts.extend(contracts)
+
+            cursor = res.data.get("next_cursor") or data.get("next_cursor")
+            if not cursor:
+                break
+
+        meta_snapshot["contracts"] = all_contracts
+        meta_snapshot["returned_contracts"] = len(all_contracts)
+        return meta_snapshot
+
+    async def get_stock_bars(
+        self,
+        ticker: str,
+        from_date: str,
+        to_date: str,
+        *,
+        interval: str = "1m",
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """Fetch all pages of /v1/stocks/bars/{ticker} (supports stocks, ETFs, SPX, VIX)."""
+        all_bars: list[dict[str, Any]] = []
+        cursor: str | None = None
+
+        while True:
+            params: dict[str, Any] = {
+                "interval": interval,
+                "from": from_date,
+                "to": to_date,
+                "limit": limit,
+            }
+            if cursor:
+                params["cursor"] = cursor
+
+            res = await self.request_json(
+                "GET",
+                f"/v1/stocks/bars/{ticker}",
+                params=params,
+            )
+            assert res.data is not None
+            data = res.data.get("data", {})
+            bars = data.get("bars") or []
+            all_bars.extend(bars)
+
+            cursor = res.data.get("next_cursor") or data.get("next_cursor")
+            if not cursor:
+                break
+
+        return all_bars
+
+    async def get_volatility_stats(self, ticker: str) -> dict[str, Any]:
+        res = await self.request_json("GET", f"/v1/volatility/stats/{ticker}")
+        assert res.data is not None
+        return res.data["data"]
+
+    async def get_volatility_term_structure(self, ticker: str) -> dict[str, Any]:
+        res = await self.request_json(
+            "GET", f"/v1/volatility/term-structure/{ticker}"
+        )
+        assert res.data is not None
+        return res.data["data"]

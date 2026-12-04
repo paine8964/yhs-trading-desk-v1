@@ -1,0 +1,230 @@
+"""Configuration management for YHS Trading Desk collector."""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+from datetime import datetime, time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+
+ET_TZ = ZoneInfo("America/New_York")
+MAX_STOCK_TRADES_TICKERS = 20
+
+RTH_START = time(9, 30)
+RTH_END = time(16, 0)
+EOD_ARCHIVE_TIME = time(16, 20)
+
+DEFAULT_INDEX_TICKERS = ("SPX", "VIX")
+DEFAULT_STOCK_TICKERS = ("TSLA", "MU", "BE", "SPY", "QQQ")
+DEFAULT_POLL_EQUITY_TICKERS = ("TSLA", "MU", "BE")
+
+
+def _parse_ticker_list(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+    if raw is None or not raw.strip():
+        return default
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in raw.split(","):
+        ticker = item.strip().upper()
+        if ticker and ticker not in seen:
+            seen.add(ticker)
+            result.append(ticker)
+    return tuple(result)
+
+
+def _parse_optional_ticker_set(raw: str | None) -> frozenset[str]:
+    if raw is None or not raw.strip():
+        return frozenset()
+    return frozenset(item.strip().upper() for item in raw.split(",") if item.strip())
+
+
+def _parse_int(raw: str | None, default: int, minimum: int = 1) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+        return max(val, minimum)
+    except ValueError:
+        return default
+
+
+def _clean_key(raw: str | None) -> str:
+    if not raw:
+        return ""
+    val = raw.strip()
+    if val.startswith("sk_live_replace_"):
+        return ""
+    return val
+
+
+@dataclass(frozen=True)
+class CollectorConfig:
+    """Immutable runtime configuration loaded from .env."""
+
+    ws_api_key: str
+    rest_api_key: str
+    index_tickers: tuple[str, ...]
+    stock_tickers: tuple[str, ...]
+    poll_equity_tickers: tuple[str, ...]
+    flow_filter_tickers: frozenset[str]
+    spx_poll_interval_sec: int
+    equity_poll_interval_sec: int
+    data_dir: Path
+    archive_dir: Path | None
+    log_level: str
+    api_base_url: str = "https://api.yehangshe.com"
+    default_ws_url: str = "wss://stream.yehangshe.com/v1/stream"
+    default_flow_ws_url: str = "wss://stream.yehangshe.com/v1/flow/stream"
+
+    @property
+    def all_tickers(self) -> tuple[str, ...]:
+        seen: set[str] = set()
+        merged: list[str] = []
+        for t in (*self.index_tickers, *self.stock_tickers):
+            if t not in seen:
+                seen.add(t)
+                merged.append(t)
+        return tuple(merged)
+
+    def raw_dir(self, session_date: str) -> Path:
+        path = self.data_dir / "raw" / session_date
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def local_archive_dir(self, session_date: str) -> Path:
+        path = self.data_dir / "archive" / session_date
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def sync_archive_dir(self, session_date: str) -> Path | None:
+        if self.archive_dir is None:
+            return None
+        path = self.archive_dir / session_date
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def validate(self, require_ws: bool = True, require_rest: bool = True) -> None:
+        if require_ws and not self.ws_api_key:
+            raise ValueError(
+                "Missing YHS_WS_API_KEY in .env (dedicated WebSocket key required)."
+            )
+        if require_rest and not self.rest_api_key:
+            raise ValueError(
+                "Missing YHS_REST_API_KEY in .env (dedicated REST key required)."
+            )
+        if len(self.stock_tickers) > MAX_STOCK_TRADES_TICKERS:
+            raise ValueError(
+                f"STOCK_TICKERS has {len(self.stock_tickers)} tickers, exceeding "
+                f"Nightwatch stock-trades channel limit of {MAX_STOCK_TRADES_TICKERS}."
+            )
+        if require_ws and require_rest and self.ws_api_key == self.rest_api_key:
+            logging.getLogger(__name__).warning(
+                "YHS_WS_API_KEY and YHS_REST_API_KEY are identical. "
+                "Using separate workload keys is recommended for isolation and revocation."
+            )
+
+
+def load_config(env_path: Path | None = None) -> CollectorConfig:
+    """Load configuration from .env and environment variables."""
+    if env_path is not None:
+        load_dotenv(dotenv_path=env_path, encoding="utf-8")
+    else:
+        load_dotenv(encoding="utf-8")
+
+    fallback_key = _clean_key(os.getenv("YHS_API_KEY"))
+    ws_key = _clean_key(os.getenv("YHS_WS_API_KEY")) or fallback_key
+    rest_key = _clean_key(os.getenv("YHS_REST_API_KEY")) or fallback_key
+
+    index_tickers = _parse_ticker_list(
+        os.getenv("INDEX_TICKERS"), DEFAULT_INDEX_TICKERS
+    )
+    stock_tickers = _parse_ticker_list(
+        os.getenv("STOCK_TICKERS"), DEFAULT_STOCK_TICKERS
+    )
+
+    raw_poll_equity = os.getenv("POLL_EQUITY_TICKERS")
+    if raw_poll_equity is not None and raw_poll_equity.strip():
+        poll_equity_tickers = _parse_ticker_list(
+            raw_poll_equity, DEFAULT_POLL_EQUITY_TICKERS
+        )
+    else:
+        poll_equity_tickers = stock_tickers
+
+    flow_filter_tickers = _parse_optional_ticker_set(os.getenv("FLOW_FILTER_TICKERS"))
+
+    data_dir = Path(os.getenv("DATA_DIR", "./data_lake")).expanduser().resolve()
+    archive_raw = os.getenv("ARCHIVE_DIR", "").strip()
+    archive_dir = Path(archive_raw).expanduser().resolve() if archive_raw else None
+
+    return CollectorConfig(
+        ws_api_key=ws_key,
+        rest_api_key=rest_key,
+        index_tickers=index_tickers,
+        stock_tickers=stock_tickers,
+        poll_equity_tickers=poll_equity_tickers,
+        flow_filter_tickers=flow_filter_tickers,
+        spx_poll_interval_sec=_parse_int(os.getenv("SPX_POLL_INTERVAL_SEC"), 300, 60),
+        equity_poll_interval_sec=_parse_int(
+            os.getenv("EQUITY_POLL_INTERVAL_SEC"), 900, 60
+        ),
+        data_dir=data_dir,
+        archive_dir=archive_dir,
+        log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+    )
+
+
+def now_et() -> datetime:
+    """Return current timezone-aware US Eastern datetime."""
+    return datetime.now(ET_TZ)
+
+
+def today_et_str() -> str:
+    """Return current US Eastern date as YYYY-MM-DD."""
+    return now_et().strftime("%Y-%m-%d")
+
+
+def is_weekday_et(dt: datetime | None = None) -> bool:
+    current = dt or now_et()
+    return current.weekday() < 5
+
+
+def is_rth_et(dt: datetime | None = None) -> bool:
+    """Return True during regular US equity trading hours (09:30-16:00 ET Mon-Fri)."""
+    current = dt or now_et()
+    if not is_weekday_et(current):
+        return False
+    t = current.time()
+    return RTH_START <= t <= RTH_END
+
+
+def setup_logging(level_name: str, data_dir: Path) -> None:
+    """Configure UTF-8 console and rotating-by-day file logging."""
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    log_dir = data_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f"collector_{today_et_str()}.log"
+
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    root = logging.getLogger()
+    root.setLevel(level)
+    root.handlers.clear()
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    root.addHandler(console_handler)
+
+    file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+
+    # Reduce noisy HTTP client logs
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)

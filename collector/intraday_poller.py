@@ -1,0 +1,273 @@
+"""Intraday REST snapshot poller (09:30-16:00 ET) for SPX 0DTE and custom equity tickers."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+from collector.config import CollectorConfig, is_rth_et, today_et_str
+from collector.storage import JsonlAppender
+from collector.yhs_rest import YhsRestClient
+
+logger = logging.getLogger(__name__)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+class IntradayPoller:
+    """Polls GEX, dealer heatmap, and 2nd-order chain Greeks during US regular hours."""
+
+    def __init__(self, config: CollectorConfig, rest_client: YhsRestClient) -> None:
+        self._config = config
+        self._rest = rest_client
+        self._gex_writer = JsonlAppender(
+            config.data_dir, "rest_dealer_gex", flush_every=1
+        )
+        self._heatmap_writer = JsonlAppender(
+            config.data_dir, "rest_dealer_heatmap", flush_every=1
+        )
+        self._greeks_writer = JsonlAppender(
+            config.data_dir, "rest_chain_greeks", flush_every=1
+        )
+        # Cache nearest expirations per (session_date, ticker) to avoid redundant calls
+        self._expiry_cache: dict[tuple[str, str], list[str]] = {}
+
+    def close(self) -> None:
+        for writer in (self._gex_writer, self._heatmap_writer, self._greeks_writer):
+            try:
+                writer.close()
+            except Exception:
+                logger.exception("Error closing poller writer")
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Run SPX (5m) and equity (15m) polling loops during RTH until stop_event."""
+        tasks = [
+            asyncio.create_task(self._run_spx_loop(stop_event), name="poll-spx"),
+            asyncio.create_task(self._run_equity_loop(stop_event), name="poll-equity"),
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            self.close()
+
+    async def _sleep_or_stop(self, seconds: float, stop_event: asyncio.Event) -> bool:
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def _run_spx_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            if is_rth_et():
+                try:
+                    await self.poll_spx_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Unhandled error in SPX poll cycle")
+                if await self._sleep_or_stop(
+                    self._config.spx_poll_interval_sec, stop_event
+                ):
+                    break
+            else:
+                if await self._sleep_or_stop(30.0, stop_event):
+                    break
+
+    async def _run_equity_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            if is_rth_et():
+                try:
+                    await self.poll_equities_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Unhandled error in equity poll cycle")
+                if await self._sleep_or_stop(
+                    self._config.equity_poll_interval_sec, stop_event
+                ):
+                    break
+            else:
+                if await self._sleep_or_stop(30.0, stop_event):
+                    break
+
+    async def poll_spx_once(self) -> None:
+        """Poll SPX 0DTE dealer-gex, dealer-heatmap, and BS order=2 chain greeks."""
+        if "SPX" not in self._config.index_tickers:
+            return
+
+        session_date = today_et_str()
+        polled_at = _utc_now_iso()
+
+        await self._poll_dealer_gex("SPX", session_date, polled_at)
+        await self._poll_dealer_heatmap("SPX", session_date, polled_at)
+        await self._poll_chain_greeks(
+            "SPX", session_date, model="bs", order=2, session_date=session_date, polled_at=polled_at
+        )
+        logger.info(
+            "SPX poll complete (quota_remaining=%s, rl_remaining=%s)",
+            self._rest.last_quota_remaining,
+            self._rest.last_ratelimit_remaining,
+        )
+
+    async def poll_equities_once(self) -> None:
+        """Poll custom equity tickers: dealer-gex, heatmap, and nearest-2-expiry binomial greeks."""
+        session_date = today_et_str()
+        polled_at = _utc_now_iso()
+
+        for ticker in self._config.poll_equity_tickers:
+            await self._poll_dealer_gex(ticker, session_date, polled_at)
+            heatmap_expirations = await self._poll_dealer_heatmap(
+                ticker, session_date, polled_at
+            )
+            expirations = await self._resolve_nearest_expirations(
+                ticker, session_date, heatmap_expirations, count=2
+            )
+            for exp in expirations:
+                await self._poll_chain_greeks(
+                    ticker,
+                    exp,
+                    model="binomial",
+                    order=2,
+                    session_date=session_date,
+                    polled_at=polled_at,
+                )
+
+        logger.info(
+            "Equity poll complete for %s (quota_remaining=%s, rl_remaining=%s)",
+            list(self._config.poll_equity_tickers),
+            self._rest.last_quota_remaining,
+            self._rest.last_ratelimit_remaining,
+        )
+
+    async def _poll_dealer_gex(
+        self, ticker: str, session_date: str, polled_at: str
+    ) -> None:
+        try:
+            res = await self._rest.get_dealer_gex_snapshot(ticker)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                logger.debug("No 0DTE dealer-gex snapshot for %s (404)", ticker)
+                return
+            logger.warning("dealer-gex snapshot failed for %s: %s", ticker, exc)
+            return
+
+        if res.not_modified or not res.data:
+            logger.debug("dealer-gex snapshot unchanged (304) for %s", ticker)
+            return
+
+        payload = res.data.get("data", {})
+        self._gex_writer.append(
+            {
+                "_polled_at": polled_at,
+                "ticker": ticker,
+                "data": payload,
+            },
+            session_date=session_date,
+        )
+
+    async def _poll_dealer_heatmap(
+        self, ticker: str, session_date: str, polled_at: str
+    ) -> list[str]:
+        try:
+            res = await self._rest.get_dealer_heatmap_snapshot(ticker)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                logger.debug("No dealer-heatmap snapshot for %s (404)", ticker)
+                return []
+            logger.warning("dealer-heatmap snapshot failed for %s: %s", ticker, exc)
+            return []
+
+        if res.not_modified or not res.data:
+            logger.debug("dealer-heatmap snapshot unchanged (304) for %s", ticker)
+            return []
+
+        payload = res.data.get("data", {})
+        self._heatmap_writer.append(
+            {
+                "_polled_at": polled_at,
+                "ticker": ticker,
+                "data": payload,
+            },
+            session_date=session_date,
+        )
+        exps = payload.get("expirations")
+        if isinstance(exps, list):
+            return [str(e) for e in exps if e]
+        return []
+
+    async def _resolve_nearest_expirations(
+        self,
+        ticker: str,
+        session_date: str,
+        hint_expirations: list[str],
+        count: int = 2,
+    ) -> list[str]:
+        cache_key = (session_date, ticker)
+        if cache_key in self._expiry_cache:
+            return self._expiry_cache[cache_key][:count]
+
+        candidates = [e for e in hint_expirations if e >= session_date]
+        if len(candidates) < count:
+            try:
+                breakdown = await self._rest.get_expiry_breakdown(ticker)
+                raw_expiries = breakdown.get("expiries") or []
+                for item in raw_expiries:
+                    if isinstance(item, dict):
+                        exp = str(item.get("expiry") or item.get("expiration") or "")
+                    else:
+                        exp = str(item)
+                    if exp >= session_date:
+                        candidates.append(exp)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to resolve expirations for %s: %s", ticker, exc
+                )
+
+        unique_sorted = sorted(set(candidates))
+        if unique_sorted:
+            self._expiry_cache[cache_key] = unique_sorted
+        return unique_sorted[:count]
+
+    async def _poll_chain_greeks(
+        self,
+        ticker: str,
+        expiration: str,
+        *,
+        model: str,
+        order: int,
+        session_date: str,
+        polled_at: str,
+    ) -> None:
+        try:
+            chain = await self._rest.get_chain_greeks(
+                ticker, expiration, model=model, order=order
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                logger.debug(
+                    "No chain-greeks for %s exp=%s (404)", ticker, expiration
+                )
+                return
+            logger.warning(
+                "chain-greeks failed for %s exp=%s: %s", ticker, expiration, exc
+            )
+            return
+
+        self._greeks_writer.append(
+            {
+                "_polled_at": polled_at,
+                "ticker": ticker,
+                "expiration": expiration,
+                "model": model,
+                "order": order,
+                "data": chain,
+            },
+            session_date=session_date,
+        )
