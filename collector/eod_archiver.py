@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -66,13 +67,20 @@ class EodArchiver:
             except asyncio.TimeoutError:
                 pass
 
-    async def archive_session(self, session_date: str | None = None) -> list[Path]:
+    async def archive_session(
+        self, session_date: str | None = None, *, skip_backfill: bool = False
+    ) -> list[Path]:
         """Backfill 1m bars & volatility, then stream-convert all JSONL to Parquet."""
         target_date = session_date or today_et_str()
-        logger.info("Starting EOD backfill + archive for %s", target_date)
+        logger.info(
+            "Starting EOD archive for %s (skip_backfill=%s)",
+            target_date,
+            skip_backfill,
+        )
 
-        await self._backfill_bars_1m(target_date)
-        await self._backfill_volatility(target_date)
+        if not skip_backfill:
+            await self._backfill_bars_1m(target_date)
+            await self._backfill_volatility(target_date)
 
         # Run DuckDB conversion in a worker thread so the event loop stays responsive
         parquet_files = await asyncio.to_thread(
@@ -199,11 +207,17 @@ class EodArchiver:
             logger.info("No raw JSONL files found in %s", raw_dir)
             return produced
 
+        tmp_spill_dir = out_dir / ".duckdb_tmp"
+        tmp_spill_dir.mkdir(parents=True, exist_ok=True)
+        spill_sql = tmp_spill_dir.as_posix().replace("'", "''")
+
         con = duckdb.connect(database=":memory:")
         try:
-            # Keep memory bounded for Dell 8GB RAM machine
-            con.execute("SET memory_limit = '1GB';")
-            con.execute("SET threads = 2;")
+            # Spill-to-disk + single-threaded streaming keeps RAM safe on 8GB Dell
+            con.execute("SET memory_limit = '1500MB';")
+            con.execute("SET threads = 1;")
+            con.execute("SET preserve_insertion_order = false;")
+            con.execute(f"SET temp_directory = '{spill_sql}';")
 
             for src in jsonl_files:
                 if src.stat().st_size == 0:
@@ -233,6 +247,7 @@ class EodArchiver:
                         tmp_dst.unlink(missing_ok=True)
         finally:
             con.close()
+            shutil.rmtree(tmp_spill_dir, ignore_errors=True)
 
         return produced
 

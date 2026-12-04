@@ -40,6 +40,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run EOD backfill + Parquet archival immediately for YYYY-MM-DD and exit.",
     )
     parser.add_argument(
+        "--convert-only",
+        action="store_true",
+        help="With --archive-date, skip REST backfill (0 units) and only convert/sync local JSONL to Parquet.",
+    )
+    parser.add_argument(
         "--env",
         type=Path,
         default=None,
@@ -108,10 +113,14 @@ async def _run_test_once(
     logger.info("--test-once completed successfully.")
 
 
-async def _run_archive_only(config: CollectorConfig, target_date: str) -> None:
+async def _run_archive_only(
+    config: CollectorConfig, target_date: str, *, convert_only: bool = False
+) -> None:
     async with YhsRestClient(config) as rest:
         archiver = EodArchiver(config, rest)
-        files = await archiver.archive_session(target_date)
+        files = await archiver.archive_session(
+            target_date, skip_backfill=convert_only
+        )
         logger.info("Archived %d files for %s", len(files), target_date)
 
 
@@ -163,15 +172,20 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(config.log_level, config.data_dir)
 
     require_ws = not args.rest_only and args.archive_date is None
+    require_rest = not (args.archive_date is not None and args.convert_only)
     try:
-        config.validate(require_ws=require_ws, require_rest=True)
+        config.validate(require_ws=require_ws, require_rest=require_rest)
     except ValueError as exc:
         logger.error("Configuration error: %s", exc)
         return 2
 
     try:
         if args.archive_date is not None:
-            asyncio.run(_run_archive_only(config, args.archive_date))
+            asyncio.run(
+                _run_archive_only(
+                    config, args.archive_date, convert_only=args.convert_only
+                )
+            )
         elif args.test_once:
             asyncio.run(_run_test_once(config, rest_only=args.rest_only))
         else:
