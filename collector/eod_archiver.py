@@ -228,11 +228,16 @@ class EodArchiver:
                 tmp_sql = tmp_dst.as_posix().replace("'", "''")
 
                 try:
-                    query = self._build_conversion_query(con, src.stem, src_sql)
-                    con.execute(
-                        f"COPY ({query}) TO '{tmp_sql}' "
-                        "(FORMAT PARQUET, COMPRESSION ZSTD)"
-                    )
+                    if src.stem == "ws_flow":
+                        self._convert_flow_chunked(
+                            con, src_sql, tmp_sql, tmp_spill_dir
+                        )
+                    else:
+                        base_read = self._base_json_read(src_sql)
+                        con.execute(
+                            f"COPY (SELECT * FROM {base_read}) TO '{tmp_sql}' "
+                            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                        )
                     tmp_dst.replace(dst)
                     produced.append(dst)
                     logger.info(
@@ -252,29 +257,77 @@ class EodArchiver:
         return produced
 
     @staticmethod
-    def _build_conversion_query(
-        con: duckdb.DuckDBPyConnection, stem: str, src_sql: str
-    ) -> str:
-        base_read = (
+    def _base_json_read(src_sql: str) -> str:
+        return (
             f"read_json_auto('{src_sql}', format='newline_delimited', "
             "maximum_object_size=33554432, ignore_errors=true)"
         )
-        if stem == "ws_flow":
-            # Deduplicate flow records by aggregate_id, keeping latest update
-            cols = [
-                row[0]
-                for row in con.execute(
-                    f"DESCRIBE SELECT * FROM {base_read} LIMIT 1"
-                ).fetchall()
-            ]
-            if "aggregate_id" in cols and "_received_at" in cols:
-                return (
-                    f"SELECT * FROM {base_read} "
-                    "QUALIFY row_number() OVER ("
-                    "PARTITION BY aggregate_id ORDER BY _received_at DESC"
-                    ") = 1"
-                )
-        return f"SELECT * FROM {base_read}"
+
+    @classmethod
+    def _convert_flow_chunked(
+        cls,
+        con: duckdb.DuckDBPyConnection,
+        src_sql: str,
+        tmp_sql: str,
+        work_dir: Path,
+        num_buckets: int = 8,
+    ) -> None:
+        """Two-stage low-memory dedup for multi-GB ws_flow.jsonl on 8GB RAM machines."""
+        base_read = cls._base_json_read(src_sql)
+        raw_pq = work_dir / "ws_flow_raw.parquet"
+        raw_pq_sql = raw_pq.as_posix().replace("'", "''")
+
+        # Stage 1: pure line-by-line streaming JSONL -> Snappy Parquet (~100MB RAM)
+        con.execute(
+            f"COPY (SELECT * FROM {base_read}) TO '{raw_pq_sql}' "
+            "(FORMAT PARQUET, COMPRESSION SNAPPY)"
+        )
+
+        cols = [
+            row[0]
+            for row in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{raw_pq_sql}') LIMIT 1"
+            ).fetchall()
+        ]
+        if "aggregate_id" not in cols or "_received_at" not in cols:
+            con.execute(
+                f"COPY (SELECT * FROM read_parquet('{raw_pq_sql}')) TO '{tmp_sql}' "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+            return
+
+        # Stage 2: hash-bucketed dedup (each bucket is 1/num_buckets of total RAM)
+        bucket_dir = work_dir / "flow_buckets"
+        bucket_dir.mkdir(parents=True, exist_ok=True)
+        bucket_files: list[Path] = []
+        for b in range(num_buckets):
+            bucket_pq = bucket_dir / f"b_{b}.parquet"
+            bucket_sql = bucket_pq.as_posix().replace("'", "''")
+            con.execute(
+                f"COPY ("
+                f"SELECT * FROM read_parquet('{raw_pq_sql}') "
+                f"WHERE (hash(coalesce(CAST(aggregate_id AS VARCHAR), '')) % {num_buckets}) = {b} "
+                f"QUALIFY row_number() OVER ("
+                f"PARTITION BY aggregate_id ORDER BY _received_at DESC"
+                f") = 1"
+                f") TO '{bucket_sql}' (FORMAT PARQUET, COMPRESSION SNAPPY)"
+            )
+            if bucket_pq.exists() and bucket_pq.stat().st_size > 0:
+                bucket_files.append(bucket_pq)
+
+        if not bucket_files:
+            con.execute(
+                f"COPY (SELECT * FROM read_parquet('{raw_pq_sql}') LIMIT 0) "
+                f"TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+            return
+
+        # Stage 3: pure streaming merge of deduped buckets -> final ZSTD Parquet
+        glob_sql = (bucket_dir / "b_*.parquet").as_posix().replace("'", "''")
+        con.execute(
+            f"COPY (SELECT * FROM read_parquet('{glob_sql}')) TO '{tmp_sql}' "
+            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
 
     @staticmethod
     def _sync_to_archive_dir(parquet_files: list[Path], sync_dir: Path) -> None:
