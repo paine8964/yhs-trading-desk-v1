@@ -358,7 +358,7 @@ def _collect_transcripts(
 
 def _build_html(payload: dict[str, Any]) -> str:
     data_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
-    return f"""<!DOCTYPE html>
+    return rf"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
@@ -401,14 +401,20 @@ def _build_html(payload: dict[str, Any]) -> str:
   .btn:hover {{ border-color: var(--cyan); }}
   .btn.active {{ background: var(--cyan); color: #061221; border-color: var(--cyan); font-weight: 600; }}
   .workspace {{
-    flex: 1; display: grid; grid-template-columns: 260px 1fr 410px; min-height: 0;
+    flex: 1; display: flex; min-height: 0; overflow: hidden;
   }}
-  @media (max-width: 1150px) {{ .workspace {{ grid-template-columns: 220px 1fr 340px; }} }}
-
-  /* Left sidebar: Knowledge & ADR cards */
   .left-rail {{
-    background: var(--panel); border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; min-height: 0;
+    width: 260px; min-width: 170px; max-width: 520px; flex-shrink: 0;
+    background: var(--panel); display: flex; flex-direction: column; min-height: 0;
+  }}
+  .resizer {{
+    width: 5px; flex-shrink: 0; cursor: col-resize; background: var(--border);
+    transition: background .15s; position: relative; z-index: 16;
+  }}
+  .resizer:hover, .resizer.dragging {{ background: var(--cyan); }}
+  .stage {{ flex: 1; min-width: 240px; }}
+  .drawer {{
+    width: 420px; min-width: 260px; max-width: 760px; flex-shrink: 0;
   }}
   .rail-head {{
     padding: 10px 12px; border-bottom: 1px solid var(--border);
@@ -612,12 +618,53 @@ def _build_html(payload: dict[str, Any]) -> str:
   .turn-nav .meta {{ font-size: 10px; color: var(--muted); margin-bottom: 3px; }}
   .turn-detail {{ overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }}
   .bubble {{
-    border-radius: 10px; padding: 12px 14px; font-size: 13px; line-height: 1.6;
-    white-space: pre-wrap; word-break: break-word;
+    border-radius: 10px; padding: 12px 15px; font-size: 13px; line-height: 1.65;
+    word-break: break-word;
   }}
-  .bubble.user {{ background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.35); }}
+  .bubble.user {{ background: rgba(56,189,248,.11); border: 1px solid rgba(56,189,248,.35); }}
   .bubble.ai {{ background: #0a1020; border: 1px solid var(--border); }}
-  .bubble-label {{ font-size: 11px; font-weight: 700; margin-bottom: 6px; color: var(--cyan); }}
+  .bubble-label {{ font-size: 11px; font-weight: 700; margin-bottom: 8px; color: var(--cyan); }}
+
+  /* Rich Markdown Typography */
+  .md-body {{ font-size: 12.5px; line-height: 1.65; color: #dbe5f7; }}
+  .md-box {{
+    background: #0a1020; border: 1px solid var(--border); border-radius: 8px; padding: 11px 13px;
+  }}
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 {{
+    margin: 12px 0 6px; color: #f8fafc; line-height: 1.35;
+  }}
+  .md-body h1 {{ font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }}
+  .md-body h2 {{ font-size: 14.5px; color: var(--cyan); }}
+  .md-body h3 {{ font-size: 13.5px; color: #c4b5fd; }}
+  .md-body h4 {{ font-size: 13px; }}
+  .md-body p {{ margin: 6px 0; }}
+  .md-body ul, .md-body ol {{ margin: 6px 0; padding-left: 20px; }}
+  .md-body li {{ margin: 3px 0; }}
+  .md-body hr {{ border: none; border-top: 1px dashed var(--border); margin: 12px 0; }}
+  .md-body blockquote {{
+    margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--cyan);
+    background: rgba(56,189,248,.07); color: #cbd5e1; border-radius: 0 6px 6px 0;
+  }}
+  .md-body code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    background: rgba(148,163,184,.16); color: #7dd3fc; padding: 1px 5px; border-radius: 4px;
+  }}
+  .md-body pre.md-code {{
+    margin: 8px 0; padding: 10px 12px; border-radius: 8px; overflow-x: auto;
+    background: #050914; border: 1px solid var(--border);
+  }}
+  .md-body pre.md-code code {{
+    background: transparent; color: #cbd5e1; padding: 0; font-size: 11.5px; line-height: 1.5;
+  }}
+  .md-body table {{
+    width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12px;
+  }}
+  .md-body th, .md-body td {{
+    border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top;
+  }}
+  .md-body th {{ background: rgba(56,189,248,.12); color: #e2e8f0; font-weight: 600; }}
+  .md-body a {{ color: var(--cyan); text-decoration: underline; cursor: pointer; }}
+  .md-body strong {{ color: #f8fafc; }}
 </style>
 </head>
 <body>
@@ -636,13 +683,15 @@ def _build_html(payload: dict[str, Any]) -> str:
 </header>
 
 <div class="workspace">
-  <aside class="left-rail">
+  <aside class="left-rail" id="left-rail">
     <div class="rail-head">
       <span>思维卡 &amp; 踩坑 ADR</span>
       <button class="btn" id="btn-clear-hl" style="padding:2px 7px;font-size:11px;">清除高亮</button>
     </div>
     <div class="rail-list" id="cards-list"></div>
   </aside>
+
+  <div class="resizer" id="resizer-left" title="左右拖动调整侧边栏宽度"></div>
 
   <section class="stage" id="stage">
     <div class="timeline-bar" id="timeline-bar">
@@ -683,6 +732,8 @@ def _build_html(payload: dict[str, Any]) -> str:
     </div>
   </section>
 
+  <div class="resizer" id="resizer-right" title="左右拖动调整详情栏宽度"></div>
+
   <aside class="drawer" id="drawer"></aside>
 </div>
 
@@ -707,13 +758,127 @@ def _build_html(payload: dict[str, Any]) -> str:
 <script>
 const DATA = {data_json};
 const POS_STORAGE_KEY = "yhs_dev_map_positions_v2";
+const LAYOUT_STORAGE_KEY = "yhs_dev_map_layout_v1";
+
+function escHtml(s) {{
+  return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}}
+
+function renderInlineMd(text) {{
+  let s = escHtml(text);
+  // Inline code first (protect content inside backticks)
+  const codes = [];
+  s = s.replace(/`([^`]+)`/g, (_, c) => {{
+    codes.push(`<code>${{c}}</code>`);
+    return `\x00C${{codes.length - 1}}\x00`;
+  }});
+  // Links: conversation:// opens built-in transcript replay
+  s = s.replace(/\[([^\]]+)\]\(conversation:\/\/([a-f0-9-]+)\)/g,
+    (_, lbl, cid) => `<a href="javascript:void(0)" onclick="openTranscript('${{cid}}')">📖 ${{lbl}}</a>`);
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+|file:\/\/[^)]+)\)/g,
+    (_, lbl, url) => `<a href="${{url}}" target="_blank" rel="noopener">${{lbl}}</a>`);
+  // Bold & italic
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/\x00C(\d+)\x00/g, (_, i) => codes[Number(i)]);
+  return s;
+}}
+
+function renderMarkdown(md) {{
+  if (!md) return "";
+  const src = String(md).replace(/\r\n/g, "\n");
+  // Protect fenced code blocks
+  const blocks = [];
+  const withPlaceholders = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {{
+    blocks.push(`<pre class="md-code"><code>${{escHtml(code.replace(/\n$/, ""))}}</code></pre>`);
+    return `\n\x00B${{blocks.length - 1}}\x00\n`;
+  }});
+
+  const lines = withPlaceholders.split("\n");
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {{
+    const line = lines[i];
+    const trim = line.trim();
+
+    if (!trim) {{ i++; continue; }}
+    const bm = trim.match(/^\x00B(\d+)\x00$/);
+    if (bm) {{ out.push(blocks[Number(bm[1])]); i++; continue; }}
+    if (/^---+$/.test(trim)) {{ out.push("<hr />"); i++; continue; }}
+
+    // Headings
+    const hm = trim.match(/^(#{{1,4}})\s+(.+)$/);
+    if (hm) {{
+      const lvl = hm[1].length;
+      out.push(`<h${{lvl}}>${{renderInlineMd(hm[2])}}</h${{lvl}}>`);
+      i++; continue;
+    }}
+
+    // Blockquote
+    if (trim.startsWith(">")) {{
+      const qLines = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {{
+        qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i++;
+      }}
+      out.push(`<blockquote>${{qLines.map(renderInlineMd).join("<br/>")}}</blockquote>`);
+      continue;
+    }}
+
+    // Markdown Table
+    if (trim.includes("|") && i + 1 < lines.length && /^\s*\|?\s*[:\-]+\s*\|/.test(lines[i + 1])) {{
+      const splitRow = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {{
+        rows.push(splitRow(lines[i]));
+        i++;
+      }}
+      out.push(`<table><thead><tr>${{headers.map(h => `<th>${{renderInlineMd(h)}}</th>`).join("")}}</tr></thead><tbody>${{rows.map(r => `<tr>${{r.map(c => `<td>${{renderInlineMd(c)}}</td>`).join("")}}</tr>`).join("")}}</tbody></table>`);
+      continue;
+    }}
+
+    // Unordered list
+    if (/^\s*[-*]\s+/.test(line)) {{
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {{
+        items.push(`<li>${{renderInlineMd(lines[i].replace(/^\s*[-*]\s+/, ""))}}</li>`);
+        i++;
+      }}
+      out.push(`<ul>${{items.join("")}}</ul>`);
+      continue;
+    }}
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {{
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {{
+        items.push(`<li>${{renderInlineMd(lines[i].replace(/^\s*\d+\.\s+/, ""))}}</li>`);
+        i++;
+      }}
+      out.push(`<ol>${{items.join("")}}</ol>`);
+      continue;
+    }}
+
+    // Paragraph
+    const pLines = [];
+    while (i < lines.length && lines[i].trim() !== "" && !/^(#{{1,4}}\s|---+$|>|\s*[-*]\s+|\s*\d+\.\s+|\x00B\d+\x00$)/.test(lines[i].trim())) {{
+      pLines.push(lines[i]);
+      i++;
+    }}
+    out.push(`<p>${{pLines.map(renderInlineMd).join("<br/>")}}</p>`);
+  }}
+  return out.join("");
+}}
 
 const allNodes = [
   {{
     id: "nightwatch", phase: "Source", name: "夜航社 2x WS + REST",
     host: "Cloud API", build_done: true, learn_done: true, version: "live",
     x: 60, y: 120, code_stats: {{ file_count: 0, total_lines: 0, files: [] }},
-    detail_md: "外部唯一实时行情与期权流数据源：\\n- flow_url: 期权大单成交流\\n- url: index-price / stock-trades / option-quotes\\n- REST: 60 RPM / 5 并发 / 100k 月配额",
+    detail_md: "外部唯一实时行情与期权流数据源：\n- flow_url: 期权大单成交流\n- url: index-price / stock-trades / option-quotes\n- REST: 60 RPM / 5 并发 / 100k 月配额",
     conversations: [{{ label: "00. MCP API Key Strategy Discussion", id: "90c39a59-5f17-4daf-9843-953e4cdeb8aa" }}],
     self_check: []
   }},
@@ -937,7 +1102,7 @@ function renderNodeDrawer(node) {{
           </label>
           ${{a ? `<button class="ans-toggle" onclick="toggleAns(this)">参考答案</button>` : ""}}
         </div>
-        ${{a ? `<div class="ans-box"><strong>参考答案：</strong>${{a}}</div>` : ""}}
+        ${{a ? `<div class="ans-box md-body"><strong>参考答案：</strong>${{renderInlineMd(a)}}</div>` : ""}}
       </div>
     `;
   }}).join("");
@@ -980,7 +1145,7 @@ function renderNodeDrawer(node) {{
     <div class="section-title">代码现状</div>
     <div>${{filesHtml}}</div>
     <div class="section-title">模块说明与 30 秒原理</div>
-    <pre>${{node.detail_md || "暂无详细说明"}}</pre>
+    <div class="md-box md-body">${{renderMarkdown(node.detail_md || "暂无详细说明")}}</div>
   `;
 }}
 
@@ -997,7 +1162,7 @@ function renderCardDrawer(card) {{
     <div class="section-title">受影响模块（画布已高亮连线）</div>
     <div class="badges">${{(card.modules || []).map(m => `<span class="badge host">${{m}}</span>`).join("")}}</div>
     <div class="section-title">凝练正文</div>
-    <pre>${{card.body}}</pre>
+    <div class="md-box md-body">${{renderMarkdown(card.body)}}</div>
   `;
 }}
 
@@ -1056,11 +1221,11 @@ function renderTranscriptModal(filter = "") {{
   document.getElementById("turn-detail").innerHTML = `
     <div class="bubble user">
       <div class="bubble-label">你当时的原始提问（第 ${{cur.turn}} 轮 · ${{cur.time}}）</div>
-      ${{cur.user.replace(/</g, "&lt;")}}
+      <div class="md-body">${{renderMarkdown(cur.user)}}</div>
     </div>
     <div class="bubble ai">
       <div class="bubble-label">Neon 当时的核心回复</div>
-      ${{(cur.assistant || "（该轮仅执行工具调用）").replace(/</g, "&lt;")}}
+      <div class="md-body">${{renderMarkdown(cur.assistant || "（该轮仅执行工具调用）")}}</div>
     </div>
   `;
 }}
@@ -1150,6 +1315,51 @@ document.getElementById("tl-close").addEventListener("click", () => {{
   timelineActiveModules = null;
   renderNodes(); renderEdges();
 }});
+
+// Resizable Left & Right Sidebars
+(function initResizers() {{
+  const leftRail = document.getElementById("left-rail");
+  const rightDrawer = document.getElementById("drawer");
+  const resLeft = document.getElementById("resizer-left");
+  const resRight = document.getElementById("resizer-right");
+
+  const saved = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) || "{{}}");
+  if (saved.left) leftRail.style.width = saved.left + "px";
+  if (saved.right) rightDrawer.style.width = saved.right + "px";
+
+  function bindResizer(handle, side) {{
+    handle.addEventListener("mousedown", (e) => {{
+      e.preventDefault();
+      handle.classList.add("dragging");
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+      const startX = e.clientX;
+      const startW = (side === "left" ? leftRail : rightDrawer).getBoundingClientRect().width;
+
+      const onMove = (me) => {{
+        const delta = me.clientX - startX;
+        const nextW = side === "left"
+          ? Math.max(170, Math.min(520, Math.round(startW + delta)))
+          : Math.max(260, Math.min(760, Math.round(startW - delta)));
+        (side === "left" ? leftRail : rightDrawer).style.width = nextW + "px";
+      }};
+      const onUp = () => {{
+        handle.classList.remove("dragging");
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        const cur = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) || "{{}}");
+        cur[side] = Math.round((side === "left" ? leftRail : rightDrawer).getBoundingClientRect().width);
+        localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(cur));
+      }};
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    }});
+  }}
+  bindResizer(resLeft, "left");
+  bindResizer(resRight, "right");
+}})();
 
 // Boot
 renderKpiSummary();
