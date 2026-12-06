@@ -12,6 +12,7 @@ from pathlib import Path
 from collector.config import CollectorConfig, load_config, setup_logging, today_et_str
 from collector.eod_archiver import EodArchiver
 from collector.intraday_poller import IntradayPoller
+from collector.relay import ThinRelayHub
 from collector.ws_recorder import DualWsRecorder
 from collector.yhs_rest import YhsRestClient
 
@@ -43,6 +44,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--convert-only",
         action="store_true",
         help="With --archive-date, skip REST backfill (0 units) and only convert/sync local JSONL to Parquet.",
+    )
+    parser.add_argument(
+        "--no-relay",
+        action="store_true",
+        help="Disable Thin Relay Data Hub broadcast server.",
     )
     parser.add_argument(
         "--env",
@@ -124,13 +130,19 @@ async def _run_archive_only(
         logger.info("Archived %d files for %s", len(files), target_date)
 
 
-async def _run_production(config: CollectorConfig, *, rest_only: bool) -> None:
+async def _run_production(
+    config: CollectorConfig, *, rest_only: bool, no_relay: bool = False
+) -> None:
     stop_event = asyncio.Event()
     _install_signal_handlers(stop_event)
 
+    relay_active = config.relay_enabled and not no_relay
     logger.info(
-        "Starting YHS Collector | rest_only=%s | indices=%s | stocks=%s | poll_equities=%s | data_dir=%s | archive_dir=%s",
+        "Starting YHS Collector | rest_only=%s | relay=%s (%s:%d) | indices=%s | stocks=%s | poll_equities=%s | data_dir=%s | archive_dir=%s",
         rest_only,
+        relay_active,
+        config.relay_host,
+        config.relay_port,
         list(config.index_tickers),
         list(config.stock_tickers),
         list(config.poll_equity_tickers),
@@ -147,14 +159,17 @@ async def _run_production(config: CollectorConfig, *, rest_only: bool) -> None:
             quota.get("monthly_limit"),
         )
 
-        poller = IntradayPoller(config, rest)
+        relay = ThinRelayHub(config) if relay_active else None
+        poller = IntradayPoller(config, rest, relay=relay)
         archiver = EodArchiver(config, rest)
         tasks = [
             asyncio.create_task(poller.run(stop_event), name="intraday-poller"),
             asyncio.create_task(archiver.run_scheduler(stop_event), name="eod-archiver"),
         ]
+        if relay is not None:
+            tasks.append(asyncio.create_task(relay.run(stop_event), name="thin-relay"))
         if not rest_only:
-            recorder = DualWsRecorder(config, rest)
+            recorder = DualWsRecorder(config, rest, relay=relay)
             tasks.append(asyncio.create_task(recorder.run(stop_event), name="ws-recorder"))
 
         try:
@@ -189,7 +204,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.test_once:
             asyncio.run(_run_test_once(config, rest_only=args.rest_only))
         else:
-            asyncio.run(_run_production(config, rest_only=args.rest_only))
+            asyncio.run(
+                _run_production(
+                    config, rest_only=args.rest_only, no_relay=args.no_relay
+                )
+            )
         return 0
     except KeyboardInterrupt:
         logger.info("Interrupted by user.")

@@ -52,6 +52,12 @@ def _parse_int(raw: str | None, default: int, minimum: int = 1) -> int:
         return default
 
 
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def _clean_key(raw: str | None) -> str:
     if not raw:
         return ""
@@ -76,6 +82,11 @@ class CollectorConfig:
     data_dir: Path
     archive_dir: Path | None
     log_level: str
+    relay_enabled: bool = True
+    relay_host: str = "0.0.0.0"
+    relay_port: int = 8765
+    relay_queue_size: int = 500
+    relay_token: str = ""
     api_base_url: str = "https://api.yehangshe.com"
     default_ws_url: str = "wss://stream.yehangshe.com/v1/stream"
     default_flow_ws_url: str = "wss://stream.yehangshe.com/v1/flow/stream"
@@ -174,6 +185,11 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         data_dir=data_dir,
         archive_dir=archive_dir,
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        relay_enabled=_parse_bool(os.getenv("RELAY_ENABLED"), True),
+        relay_host=os.getenv("RELAY_HOST", "0.0.0.0").strip() or "0.0.0.0",
+        relay_port=_parse_int(os.getenv("RELAY_PORT"), 8765, 1),
+        relay_queue_size=_parse_int(os.getenv("RELAY_QUEUE_SIZE"), 500, 10),
+        relay_token=os.getenv("RELAY_TOKEN", "").strip(),
     )
 
 

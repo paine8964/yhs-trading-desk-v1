@@ -7,7 +7,7 @@ import json
 import logging
 import ssl
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import certifi
 import websockets
@@ -16,6 +16,9 @@ from websockets.exceptions import ConnectionClosed
 from collector.config import CollectorConfig
 from collector.storage import JsonlAppender
 from collector.yhs_rest import YhsRestClient
+
+if TYPE_CHECKING:
+    from collector.relay import ThinRelayHub
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +30,15 @@ def _utc_now_iso() -> str:
 class DualWsRecorder:
     """Manages both Nightwatch WS connections using dedicated YHS_WS_API_KEY."""
 
-    def __init__(self, config: CollectorConfig, rest_client: YhsRestClient) -> None:
+    def __init__(
+        self,
+        config: CollectorConfig,
+        rest_client: YhsRestClient,
+        relay: ThinRelayHub | None = None,
+    ) -> None:
         self._config = config
         self._rest = rest_client
+        self._relay = relay
         self._index_writer = JsonlAppender(config.data_dir, "ws_index_price")
         self._trades_writer = JsonlAppender(config.data_dir, "ws_stock_trades")
         self._flow_writer = JsonlAppender(config.data_dir, "ws_flow")
@@ -224,17 +233,30 @@ class DualWsRecorder:
                 record = self._normalize_flow_record(item, received_at)
                 if record is not None:
                     self._flow_writer.append(record)
+                    if self._relay is not None:
+                        tk = str(
+                            record.get("ticker")
+                            or record.get("underlying_symbol")
+                            or record.get("underlying")
+                            or ""
+                        )
+                        self._relay.publish("flow", record, ticker=tk)
             return
 
         for item in items:
             record = dict(item)
             record["_received_at"] = received_at
+            tk = str(record.get("ticker") or record.get("symbol") or "")
             if channel == "index-price" or (
                 not channel and record.get("ticker") in self._config.index_tickers
             ):
                 self._index_writer.append(record)
+                if self._relay is not None:
+                    self._relay.publish("index_price", record, ticker=tk)
             else:
                 self._trades_writer.append(record)
+                if self._relay is not None:
+                    self._relay.publish("stock_trades", record, ticker=tk)
 
     def _normalize_flow_record(
         self, payload: dict[str, Any], received_at: str

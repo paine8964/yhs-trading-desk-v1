@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from collector.config import CollectorConfig, is_rth_et, today_et_str
 from collector.storage import JsonlAppender
 from collector.yhs_rest import YhsRestClient
+
+if TYPE_CHECKING:
+    from collector.relay import ThinRelayHub
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +26,15 @@ def _utc_now_iso() -> str:
 class IntradayPoller:
     """Polls GEX, dealer heatmap, and 2nd-order chain Greeks during US regular hours."""
 
-    def __init__(self, config: CollectorConfig, rest_client: YhsRestClient) -> None:
+    def __init__(
+        self,
+        config: CollectorConfig,
+        rest_client: YhsRestClient,
+        relay: ThinRelayHub | None = None,
+    ) -> None:
         self._config = config
         self._rest = rest_client
+        self._relay = relay
         self._gex_writer = JsonlAppender(
             config.data_dir, "rest_dealer_gex", flush_every=1
         )
@@ -163,14 +172,14 @@ class IntradayPoller:
             return
 
         payload = res.data.get("data", {})
-        self._gex_writer.append(
-            {
-                "_polled_at": polled_at,
-                "ticker": ticker,
-                "data": payload,
-            },
-            session_date=session_date,
-        )
+        record = {
+            "_polled_at": polled_at,
+            "ticker": ticker,
+            "data": payload,
+        }
+        self._gex_writer.append(record, session_date=session_date)
+        if self._relay is not None:
+            self._relay.publish("dealer_gex", record, ticker=ticker)
 
     async def _poll_dealer_heatmap(
         self, ticker: str, session_date: str, polled_at: str
@@ -189,14 +198,14 @@ class IntradayPoller:
             return []
 
         payload = res.data.get("data", {})
-        self._heatmap_writer.append(
-            {
-                "_polled_at": polled_at,
-                "ticker": ticker,
-                "data": payload,
-            },
-            session_date=session_date,
-        )
+        record = {
+            "_polled_at": polled_at,
+            "ticker": ticker,
+            "data": payload,
+        }
+        self._heatmap_writer.append(record, session_date=session_date)
+        if self._relay is not None:
+            self._relay.publish("dealer_heatmap", record, ticker=ticker)
         exps = payload.get("expirations")
         if isinstance(exps, list):
             return [str(e) for e in exps if e]
@@ -260,14 +269,14 @@ class IntradayPoller:
             )
             return
 
-        self._greeks_writer.append(
-            {
-                "_polled_at": polled_at,
-                "ticker": ticker,
-                "expiration": expiration,
-                "model": model,
-                "order": order,
-                "data": chain,
-            },
-            session_date=session_date,
-        )
+        record = {
+            "_polled_at": polled_at,
+            "ticker": ticker,
+            "expiration": expiration,
+            "model": model,
+            "order": order,
+            "data": chain,
+        }
+        self._greeks_writer.append(record, session_date=session_date)
+        if self._relay is not None:
+            self._relay.publish("chain_greeks", record, ticker=ticker)

@@ -1,0 +1,323 @@
+"""Lightweight, non-blocking Thin Relay Data Hub (WS + HTTP on a single port).
+
+Runs alongside the Dell collector with minimal memory (<20 MB overhead):
+  - WS  /relay      : Real-time fan-out of Nightwatch WS & REST snapshot envelopes
+  - GET /health     : Hub health, client count, published/dropped counters
+  - GET /snapshots  : Latest in-memory GEX / Heatmap / Chain Greeks snapshots (0 quota)
+  - GET /today/{s}  : Catch-up lines from today's local JSONL (optional ?tail=N)
+
+Fault-isolation guarantee:
+  publish() is synchronous, O(1), and never awaits network I/O. Slow or crashed
+  downstream clients drop their own oldest queued frames and can never stall
+  upstream Nightwatch recording.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from http import HTTPStatus
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Request, Response
+
+from collector.config import CollectorConfig, today_et_str
+
+logger = logging.getLogger(__name__)
+
+SNAPSHOT_CHANNELS = frozenset({"dealer_gex", "dealer_heatmap", "chain_greeks"})
+ALLOWED_TODAY_STREAMS = frozenset(
+    {
+        "ws_index_price",
+        "ws_stock_trades",
+        "ws_flow",
+        "rest_dealer_gex",
+        "rest_dealer_heatmap",
+        "rest_chain_greeks",
+    }
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+@dataclass
+class _ClientSub:
+    queue: asyncio.Queue[str]
+    channels: frozenset[str]  # empty = all channels
+    tickers: frozenset[str]  # empty = all tickers
+
+
+class ThinRelayHub:
+    """In-memory bounded pub/sub + single-port WS/HTTP relay for downstream compute."""
+
+    def __init__(self, config: CollectorConfig) -> None:
+        self._config = config
+        self._clients: dict[int, _ClientSub] = {}
+        self._next_client_id: int = 1
+        self._latest_snapshots: dict[tuple[str, str], dict[str, Any]] = {}
+        self._published_counts: dict[str, int] = {}
+        self._dropped_frames: int = 0
+
+    @property
+    def client_count(self) -> int:
+        return len(self._clients)
+
+    @property
+    def dropped_frames(self) -> int:
+        return self._dropped_frames
+
+    def publish(
+        self, channel: str, data: dict[str, Any], *, ticker: str = ""
+    ) -> None:
+        """Non-blocking fan-out of a standard snake_case envelope to all clients."""
+        norm_ticker = ticker.upper() if ticker else ""
+        envelope = {
+            "channel": channel,
+            "ticker": norm_ticker,
+            "ts_utc": _utc_now_iso(),
+            "data": data,
+        }
+        self._published_counts[channel] = self._published_counts.get(channel, 0) + 1
+
+        if channel in SNAPSHOT_CHANNELS and norm_ticker:
+            self._latest_snapshots[(channel, norm_ticker)] = envelope
+
+        if not self._clients:
+            return
+
+        try:
+            encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            logger.exception("Relay failed to serialize frame for channel=%s", channel)
+            return
+
+        for sub in list(self._clients.values()):
+            if sub.channels and channel not in sub.channels:
+                continue
+            if sub.tickers and norm_ticker and norm_ticker not in sub.tickers:
+                continue
+            if sub.queue.full():
+                try:
+                    sub.queue.get_nowait()
+                    self._dropped_frames += 1
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                sub.queue.put_nowait(encoded)
+            except asyncio.QueueFull:
+                self._dropped_frames += 1
+
+    def _is_authorized(self, request: Request) -> bool:
+        expected = self._config.relay_token
+        if not expected:
+            return True
+        auth = request.headers.get("Authorization", "")
+        if auth == f"Bearer {expected}":
+            return True
+        query = parse_qs(urlsplit(request.path).query)
+        return query.get("token", [""])[0] == expected
+
+    def _json_response(self, status: HTTPStatus, body: Any) -> Response:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers = Headers(
+            [
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Content-Length", str(len(raw))),
+                ("Access-Control-Allow-Origin", "*"),
+            ]
+        )
+        return Response(status.value, status.phrase, headers, raw)
+
+    def _text_response(self, status: HTTPStatus, text: str) -> Response:
+        raw = text.encode("utf-8")
+        headers = Headers(
+            [
+                ("Content-Type", "application/x-ndjson; charset=utf-8"),
+                ("Content-Length", str(len(raw))),
+                ("Access-Control-Allow-Origin", "*"),
+            ]
+        )
+        return Response(status.value, status.phrase, headers, raw)
+
+    def _process_request(
+        self, _connection: ServerConnection, request: Request
+    ) -> Response | None:
+        if not self._is_authorized(request):
+            return self._json_response(
+                HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}
+            )
+
+        parsed = urlsplit(request.path)
+        path = parsed.path.rstrip("/") or "/"
+
+        if path in ("/relay", "/"):
+            # Return None to proceed with WebSocket handshake
+            return None
+
+        if path == "/health":
+            return self._json_response(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "session_date": today_et_str(),
+                    "clients": len(self._clients),
+                    "published_counts": dict(self._published_counts),
+                    "dropped_frames": self._dropped_frames,
+                    "snapshots_cached": len(self._latest_snapshots),
+                    "ts_utc": _utc_now_iso(),
+                },
+            )
+
+        if path == "/snapshots":
+            items = list(self._latest_snapshots.values())
+            return self._json_response(
+                HTTPStatus.OK,
+                {
+                    "session_date": today_et_str(),
+                    "count": len(items),
+                    "snapshots": items,
+                },
+            )
+
+        if path.startswith("/today/"):
+            stream_name = path.removeprefix("/today/")
+            if stream_name not in ALLOWED_TODAY_STREAMS:
+                return self._json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": f"invalid stream '{stream_name}'",
+                        "allowed": sorted(ALLOWED_TODAY_STREAMS),
+                    },
+                )
+            query = parse_qs(parsed.query)
+            session_date = query.get("date", [today_et_str()])[0]
+            tail_raw = query.get("tail", ["2000"])[0]
+            try:
+                tail_n = max(1, min(int(tail_raw), 20000))
+            except ValueError:
+                tail_n = 2000
+
+            jsonl_path = self._config.data_dir / "raw" / session_date / f"{stream_name}.jsonl"
+            if not jsonl_path.exists():
+                return self._text_response(HTTPStatus.OK, "")
+
+            try:
+                with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+                    tail_lines = deque(fh, maxlen=tail_n)
+                return self._text_response(HTTPStatus.OK, "".join(tail_lines))
+            except OSError as exc:
+                return self._json_response(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
+                )
+
+        return self._json_response(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+
+    async def _handle_ws_client(self, ws: ServerConnection) -> None:
+        raw_path = ws.request.path if ws.request is not None else "/relay"
+        query = parse_qs(urlsplit(raw_path).query)
+        ch_filter = frozenset(
+            c.strip()
+            for item in query.get("channels", [])
+            for c in item.split(",")
+            if c.strip()
+        )
+        tk_filter = frozenset(
+            t.strip().upper()
+            for item in query.get("tickers", [])
+            for t in item.split(",")
+            if t.strip()
+        )
+
+        client_id = self._next_client_id
+        self._next_client_id += 1
+        sub = _ClientSub(
+            queue=asyncio.Queue(maxsize=self._config.relay_queue_size),
+            channels=ch_filter,
+            tickers=tk_filter,
+        )
+        self._clients[client_id] = sub
+        peer = ws.remote_address
+        logger.info(
+            "Relay client #%d connected from %s (channels=%s, tickers=%s, total=%d)",
+            client_id,
+            peer,
+            sorted(ch_filter) or "ALL",
+            sorted(tk_filter) or "ALL",
+            len(self._clients),
+        )
+
+        try:
+            hello = json.dumps(
+                {
+                    "channel": "hello",
+                    "ticker": "",
+                    "ts_utc": _utc_now_iso(),
+                    "data": {
+                        "client_id": client_id,
+                        "session_date": today_et_str(),
+                        "snapshots_cached": len(self._latest_snapshots),
+                    },
+                },
+                ensure_ascii=False,
+            )
+            await ws.send(hello)
+
+            while True:
+                try:
+                    msg = await asyncio.wait_for(sub.queue.get(), timeout=20.0)
+                    await ws.send(msg)
+                except asyncio.TimeoutError:
+                    hb = json.dumps(
+                        {
+                            "channel": "heartbeat",
+                            "ticker": "",
+                            "ts_utc": _utc_now_iso(),
+                            "data": {"clients": len(self._clients)},
+                        },
+                        ensure_ascii=False,
+                    )
+                    await ws.send(hb)
+        except ConnectionClosed:
+            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Relay client #%d ended with error: %s", client_id, exc)
+        finally:
+            self._clients.pop(client_id, None)
+            logger.info(
+                "Relay client #%d disconnected (total=%d)",
+                client_id,
+                len(self._clients),
+            )
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Start the single-port WS/HTTP Thin Relay server until stop_event is set."""
+        host = self._config.relay_host
+        port = self._config.relay_port
+        async with serve(
+            self._handle_ws_client,
+            host,
+            port,
+            process_request=self._process_request,
+            ping_interval=20,
+            ping_timeout=20,
+            max_size=4 * 1024 * 1024,
+        ):
+            logger.info(
+                "Thin Relay Data Hub listening on ws://%s:%d/relay (HTTP: /health, /snapshots, /today/{stream})",
+                host,
+                port,
+            )
+            await stop_event.wait()
+        logger.info("Thin Relay Data Hub stopped.")
