@@ -7,7 +7,7 @@
 
 | ID | 阶段 | 模块名称 | 运行宿主 | Build | Learn | 当前版本 | 关键代码路径 |
 | :--- | :--- | :--- | :--- | :---: | :---: | :--- | :--- |
-| `collector` | Phase 1 | Nightwatch 采集与归档 | Dell 8G | [x] | [ ] | v0.3 | `collector/` |
+| `collector` | Phase 1 | Nightwatch 采集与归档 | Dell 8G | [x] | [ ] | v0.4 | `collector/` |
 | `relay` | Phase 1.5 | 哑管道 Data Hub (Thin Relay) | Dell 8G | [x] | [ ] | v0.1 | `collector/relay.py` |
 | `core` | Phase 2 | 公共数学与期权结构引擎 | Mac 16G | [ ] | [ ] | planned | `core/` |
 | `web` | Phase 3 | 简易 TradingView 看盘终端 | Mac 16G | [ ] | [ ] | planned | `web/` |
@@ -26,9 +26,11 @@
   - `47de82c` 初始 Phase 1 采集器（双 WS 录制 + REST 轮询 + 盘后归档）
   - `6cbb7d3` 开启 DuckDB 磁盘溢出并新增 `--convert-only` 模式
   - `d0f4463` 3 阶段哈希分桶去重，解决 Dell 8G 内存 `ws_flow` 归档 OOM
+  - `v0.4` 升级单层 `session_date` Hive 分区、Parquet V2 + ZSTD + SBBF、复合排序与 `.env` 硬件可移植参数
 - **关联对话**:
   - [00. MCP API Key Strategy Discussion](conversation://90c39a59-5f17-4daf-9843-953e4cdeb8aa)
   - [架构演进、控制塔与 Data Hub 规划](conversation://faba5c09-7d46-47d5-8dc5-28255b68198b)
+  - [项目全量扫描与 Parquet V2 归档升级](conversation://4e16f1c6-d76e-44ad-ab40-9720e432ce84)
 - **30 秒原理图解**:
   - `DualWsRecorder` 同时占用夜航社 2 条独立 WS（`flow_url` 推大单，`url` 推指数与成交），收到帧后通过 `JsonlAppender` 缓冲追加落盘，零阻塞。
   - `IntradayPoller` 在 ≤45 RPM / ≤3 并发红线下定时拉取 GEX/期权链快照（带 `ETag/304` 省配额）。
@@ -40,6 +42,8 @@
      - **参考答案**: 夜航社给的 2 条 WS 不是同数据的冗余名额，而是按数据域拆分的 `flow_url`（大单流）和 `url`（指数/成交/报价），`collector/ws_recorder.py` 的 `DualWsRecorder` 已同时占满两条线；若两台机连同一入口会互相踢下线，正确解法是 Dell 独占上游并用 Thin Relay 局域网转发给 Mac。
   3. 为什么 `eod_archiver.py` 在 Dell 上要改用 3 阶段哈希分桶去重，而不是直接 DuckDB 全局去重？
      - **参考答案**: Dell 仅 8G 内存（Windows 自身占约 4G），盘中 `ws_flow.jsonl` 按 `aggregate_id` 会反复推送订单更新；直接全表全局 `ROW_NUMBER()` 去重会打爆内存触发 OOM，改成按哈希分桶写临时文件再逐桶去重（commit `d0f4463`），能把内存峰值稳稳压在安全线内。
+  4. 为什么归档目录只按 `session_date` 做单层 Hive 分区，而不按 `(session_date, ticker)` 建两层子目录？
+     - **参考答案**: 按标的再拆目录会在几个月内产生数万个碎片小文件，拖垮文件系统元数据遍历与云盘同步；只按交易日做单层分区，再在单个 Parquet V2 文件内按 `(ticker, ..., ts)` 物理排序并开启 Zone Map + SBBF Bloom Filter，既避免小文件灾难，又能跳过 90%+ 无关 Row Group。
 
 ### `relay` — 哑管道 Data Hub (Phase 1.5)
 - **状态**: Build `[x]` | Learn `[ ]` | 宿主: `Dell 8G`

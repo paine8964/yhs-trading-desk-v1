@@ -87,6 +87,14 @@ class CollectorConfig:
     relay_port: int = 8765
     relay_queue_size: int = 500
     relay_token: str = ""
+    duckdb_memory_limit: str = "1500MB"
+    duckdb_threads: int = 1
+    duckdb_max_temp_size: str = "8GB"
+    duckdb_temp_dir: Path | None = None
+    parquet_layout: str = "hive"
+    parquet_row_group_size: int = 122880
+    parquet_compression_level: int = 3
+    parquet_flow_buckets: int = 8
     api_base_url: str = "https://api.yehangshe.com"
     default_ws_url: str = "wss://stream.yehangshe.com/v1/stream"
     default_flow_ws_url: str = "wss://stream.yehangshe.com/v1/flow/stream"
@@ -111,12 +119,31 @@ class CollectorConfig:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def local_archive_file(self, stream_name: str, session_date: str) -> Path:
+        if self.parquet_layout == "flat":
+            out_dir = self.local_archive_dir(session_date)
+            return out_dir / f"{stream_name}.parquet"
+        out_dir = self.data_dir / "archive" / stream_name / f"session_date={session_date}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return out_dir / "part-0.parquet"
+
     def sync_archive_dir(self, session_date: str) -> Path | None:
         if self.archive_dir is None:
             return None
         path = self.archive_dir / session_date
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    def sync_archive_file(self, stream_name: str, session_date: str) -> Path | None:
+        if self.archive_dir is None:
+            return None
+        if self.parquet_layout == "flat":
+            out_dir = self.sync_archive_dir(session_date)
+            assert out_dir is not None
+            return out_dir / f"{stream_name}.parquet"
+        out_dir = self.archive_dir / stream_name / f"session_date={session_date}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return out_dir / "part-0.parquet"
 
     def validate(self, require_ws: bool = True, require_rest: bool = True) -> None:
         if require_ws and not self.ws_api_key:
@@ -170,6 +197,13 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
     data_dir = Path(os.getenv("DATA_DIR", "./data_lake")).expanduser().resolve()
     archive_raw = os.getenv("ARCHIVE_DIR", "").strip()
     archive_dir = Path(archive_raw).expanduser().resolve() if archive_raw else None
+    duckdb_temp_raw = os.getenv("DUCKDB_TEMP_DIR", "").strip()
+    duckdb_temp_dir = (
+        Path(duckdb_temp_raw).expanduser().resolve() if duckdb_temp_raw else None
+    )
+    parquet_layout = os.getenv("PARQUET_LAYOUT", "hive").strip().lower()
+    if parquet_layout not in ("hive", "flat"):
+        parquet_layout = "hive"
 
     return CollectorConfig(
         ws_api_key=ws_key,
@@ -190,6 +224,19 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         relay_port=_parse_int(os.getenv("RELAY_PORT"), 8765, 1),
         relay_queue_size=_parse_int(os.getenv("RELAY_QUEUE_SIZE"), 500, 10),
         relay_token=os.getenv("RELAY_TOKEN", "").strip(),
+        duckdb_memory_limit=os.getenv("DUCKDB_MEMORY_LIMIT", "1500MB").strip()
+        or "1500MB",
+        duckdb_threads=_parse_int(os.getenv("DUCKDB_THREADS"), 1, 1),
+        duckdb_max_temp_size=os.getenv("DUCKDB_MAX_TEMP_SIZE", "8GB").strip() or "8GB",
+        duckdb_temp_dir=duckdb_temp_dir,
+        parquet_layout=parquet_layout,
+        parquet_row_group_size=_parse_int(
+            os.getenv("PARQUET_ROW_GROUP_SIZE"), 122880, 1024
+        ),
+        parquet_compression_level=min(
+            _parse_int(os.getenv("PARQUET_COMPRESSION_LEVEL"), 3, 1), 22
+        ),
+        parquet_flow_buckets=_parse_int(os.getenv("PARQUET_FLOW_BUCKETS"), 8, 1),
     )
 
 

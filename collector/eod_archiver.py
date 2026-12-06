@@ -83,18 +83,21 @@ class EodArchiver:
             await self._backfill_volatility(target_date)
 
         # Run DuckDB conversion in a worker thread so the event loop stays responsive
-        parquet_files = await asyncio.to_thread(
+        archived_items = await asyncio.to_thread(
             self._convert_raw_to_parquet, target_date
         )
 
-        sync_dir = self._config.sync_archive_dir(target_date)
-        if sync_dir is not None:
-            await asyncio.to_thread(self._sync_to_archive_dir, parquet_files, sync_dir)
+        if self._config.archive_dir is not None and archived_items:
+            await asyncio.to_thread(
+                self._sync_to_archive_dir, archived_items, target_date
+            )
 
+        parquet_files = [path for _, path in archived_items]
         logger.info(
-            "EOD archive finished for %s: %d parquet files (quota_remaining=%s)",
+            "EOD archive finished for %s: %d parquet files (layout=%s, quota_remaining=%s)",
             target_date,
             len(parquet_files),
+            self._config.parquet_layout,
             self._rest.last_quota_remaining,
         )
         return parquet_files
@@ -197,53 +200,66 @@ class EodArchiver:
             stats_writer.close()
             term_writer.close()
 
-    def _convert_raw_to_parquet(self, session_date: str) -> list[Path]:
+    def _convert_raw_to_parquet(self, session_date: str) -> list[tuple[str, Path]]:
         raw_dir = self._config.raw_dir(session_date)
-        out_dir = self._config.local_archive_dir(session_date)
-        produced: list[Path] = []
+        produced: list[tuple[str, Path]] = []
 
         jsonl_files = sorted(raw_dir.glob("*.jsonl"))
         if not jsonl_files:
             logger.info("No raw JSONL files found in %s", raw_dir)
             return produced
 
-        tmp_spill_dir = out_dir / ".duckdb_tmp"
+        spill_base = (
+            self._config.duckdb_temp_dir
+            if self._config.duckdb_temp_dir is not None
+            else (self._config.data_dir / "archive" / ".duckdb_tmp")
+        )
+        tmp_spill_dir = spill_base / f"eod_{session_date}"
         tmp_spill_dir.mkdir(parents=True, exist_ok=True)
         spill_sql = tmp_spill_dir.as_posix().replace("'", "''")
+        mem_sql = self._config.duckdb_memory_limit.replace("'", "''")
+        max_tmp_sql = self._config.duckdb_max_temp_size.replace("'", "''")
 
         con = duckdb.connect(database=":memory:")
         try:
-            # Spill-to-disk + single-threaded streaming keeps RAM safe on 8GB Dell
-            con.execute("SET memory_limit = '1500MB';")
-            con.execute("SET threads = 1;")
+            # Hardware-portable DuckDB limits (Dell 8GB safe defaults, scalable via .env)
+            con.execute(f"SET memory_limit = '{mem_sql}';")
+            con.execute(f"SET threads = {self._config.duckdb_threads};")
             con.execute("SET preserve_insertion_order = false;")
             con.execute(f"SET temp_directory = '{spill_sql}';")
+            con.execute(f"SET max_temp_directory_size = '{max_tmp_sql}';")
 
             for src in jsonl_files:
                 if src.stat().st_size == 0:
                     continue
-                dst = out_dir / f"{src.stem}.parquet"
-                tmp_dst = out_dir / f".{src.stem}.parquet.tmp"
+                stream_name = src.stem
+                dst = self._config.local_archive_file(stream_name, session_date)
+                tmp_dst = dst.with_name(f".{dst.name}.tmp")
                 src_sql = src.as_posix().replace("'", "''")
                 tmp_sql = tmp_dst.as_posix().replace("'", "''")
 
                 try:
-                    if src.stem == "ws_flow":
+                    if stream_name == "ws_flow":
                         self._convert_flow_chunked(
-                            con, src_sql, tmp_sql, tmp_spill_dir
+                            con,
+                            src_sql,
+                            tmp_sql,
+                            tmp_spill_dir,
+                            session_date=session_date,
                         )
                     else:
-                        base_read = self._base_json_read(src_sql)
-                        con.execute(
-                            f"COPY (SELECT * FROM {base_read}) TO '{tmp_sql}' "
-                            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                        self._convert_standard_stream(
+                            con,
+                            src_sql,
+                            tmp_sql,
+                            session_date=session_date,
                         )
                     tmp_dst.replace(dst)
-                    produced.append(dst)
+                    produced.append((stream_name, dst))
                     logger.info(
                         "Archived %s -> %s (%.1f KB)",
                         src.name,
-                        dst.name,
+                        dst,
                         dst.stat().st_size / 1024.0,
                     )
                 except Exception:
@@ -263,21 +279,119 @@ class EodArchiver:
             "maximum_object_size=33554432, ignore_errors=true)"
         )
 
+    @staticmethod
+    def _quote_ident(name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
+
+    def _parquet_copy_options(self) -> str:
+        return (
+            "FORMAT PARQUET, "
+            "PARQUET_VERSION V2, "
+            "COMPRESSION ZSTD, "
+            f"COMPRESSION_LEVEL {self._config.parquet_compression_level}, "
+            f"ROW_GROUP_SIZE {self._config.parquet_row_group_size}, "
+            "WRITE_BLOOM_FILTER true, "
+            "BLOOM_FILTER_FALSE_POSITIVE_RATIO 0.01"
+        )
+
     @classmethod
-    def _convert_flow_chunked(
+    def _build_cleaned_sorted_query(
         cls,
+        con: duckdb.DuckDBPyConnection,
+        relation_sql: str,
+        session_date: str,
+    ) -> tuple[str, bool]:
+        """Build a SELECT with NaN->NULL cleaning, embedded DATE session_date, and composite ORDER BY."""
+        schema_rows = con.execute(f"DESCRIBE SELECT * FROM {relation_sql}").fetchall()
+        col_types = [(row[0], str(row[1]).upper()) for row in schema_rows]
+        col_names = [name for name, _ in col_types]
+
+        select_exprs: list[str] = []
+        has_session_date = False
+        for name, dtype in col_types:
+            q = cls._quote_ident(name)
+            if name == "session_date":
+                has_session_date = True
+                select_exprs.append(f"TRY_CAST({q} AS DATE) AS {q}")
+            elif dtype in ("FLOAT", "DOUBLE", "FLOAT4", "FLOAT8"):
+                select_exprs.append(f"CASE WHEN isnan({q}) THEN NULL ELSE {q} END AS {q}")
+            else:
+                select_exprs.append(q)
+
+        if not has_session_date:
+            date_sql = session_date.replace("'", "''")
+            select_exprs.append(f"CAST('{date_sql}' AS DATE) AS session_date")
+
+        # Composite lexicographical sort: (ticker, expiration, strike, right, ts)
+        sort_tiers = (
+            ("ticker", "underlying_symbol", "underlying", "symbol"),
+            ("expiration", "expiry"),
+            ("strike_milli", "strike"),
+            ("option_right", "option_type", "contract_type", "put_call", "right"),
+            ("ts_ns", "ts", "timestamp", "t", "executed_at", "_polled_at", "_received_at", "_fetched_at"),
+        )
+        sort_cols: list[str] = []
+        col_set = set(col_names)
+        for tier in sort_tiers:
+            for candidate in tier:
+                if candidate in col_set:
+                    sort_cols.append(f"{cls._quote_ident(candidate)} ASC")
+                    break
+
+        sql = f"SELECT {', '.join(select_exprs)} FROM {relation_sql}"
+        if sort_cols:
+            sql += f" ORDER BY {', '.join(sort_cols)}"
+        return sql, bool(sort_cols)
+
+    def _copy_final_parquet(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        relation_sql: str,
+        tmp_sql: str,
+        session_date: str,
+    ) -> None:
+        query_sql, has_sort = self._build_cleaned_sorted_query(
+            con, relation_sql, session_date
+        )
+        # preserve_insertion_order=true is required so DuckDB honors ORDER BY in output Row Groups
+        con.execute(
+            f"SET preserve_insertion_order = {'true' if has_sort else 'false'};"
+        )
+        try:
+            con.execute(
+                f"COPY ({query_sql}) TO '{tmp_sql}' ({self._parquet_copy_options()})"
+            )
+        finally:
+            con.execute("SET preserve_insertion_order = false;")
+
+    def _convert_standard_stream(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        src_sql: str,
+        tmp_sql: str,
+        *,
+        session_date: str,
+    ) -> None:
+        base_read = self._base_json_read(src_sql)
+        self._copy_final_parquet(con, base_read, tmp_sql, session_date)
+
+    def _convert_flow_chunked(
+        self,
         con: duckdb.DuckDBPyConnection,
         src_sql: str,
         tmp_sql: str,
         work_dir: Path,
-        num_buckets: int = 8,
+        *,
+        session_date: str,
     ) -> None:
-        """Two-stage low-memory dedup for multi-GB ws_flow.jsonl on 8GB RAM machines."""
-        base_read = cls._base_json_read(src_sql)
+        """Three-stage low-memory dedup + sorted Parquet V2 write for ws_flow.jsonl."""
+        num_buckets = self._config.parquet_flow_buckets
+        base_read = self._base_json_read(src_sql)
         raw_pq = work_dir / "ws_flow_raw.parquet"
         raw_pq_sql = raw_pq.as_posix().replace("'", "''")
 
         # Stage 1: pure line-by-line streaming JSONL -> Snappy Parquet (~100MB RAM)
+        con.execute("SET preserve_insertion_order = false;")
         con.execute(
             f"COPY (SELECT * FROM {base_read}) TO '{raw_pq_sql}' "
             "(FORMAT PARQUET, COMPRESSION SNAPPY)"
@@ -290,9 +404,8 @@ class EodArchiver:
             ).fetchall()
         ]
         if "aggregate_id" not in cols or "_received_at" not in cols:
-            con.execute(
-                f"COPY (SELECT * FROM read_parquet('{raw_pq_sql}')) TO '{tmp_sql}' "
-                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            self._copy_final_parquet(
+                con, f"read_parquet('{raw_pq_sql}')", tmp_sql, session_date
             )
             return
 
@@ -316,22 +429,23 @@ class EodArchiver:
                 bucket_files.append(bucket_pq)
 
         if not bucket_files:
-            con.execute(
-                f"COPY (SELECT * FROM read_parquet('{raw_pq_sql}') LIMIT 0) "
-                f"TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+            self._copy_final_parquet(
+                con, f"(SELECT * FROM read_parquet('{raw_pq_sql}') LIMIT 0)", tmp_sql, session_date
             )
             return
 
-        # Stage 3: pure streaming merge of deduped buckets -> final ZSTD Parquet
+        # Stage 3: cleaned + composite-sorted merge of deduped buckets -> Parquet V2 ZSTD + SBBF
         glob_sql = (bucket_dir / "b_*.parquet").as_posix().replace("'", "''")
-        con.execute(
-            f"COPY (SELECT * FROM read_parquet('{glob_sql}')) TO '{tmp_sql}' "
-            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        self._copy_final_parquet(
+            con, f"read_parquet('{glob_sql}')", tmp_sql, session_date
         )
 
-    @staticmethod
-    def _sync_to_archive_dir(parquet_files: list[Path], sync_dir: Path) -> None:
-        for src in parquet_files:
-            dst = sync_dir / src.name
+    def _sync_to_archive_dir(
+        self, archived_items: list[tuple[str, Path]], session_date: str
+    ) -> None:
+        for stream_name, src in archived_items:
+            dst = self._config.sync_archive_file(stream_name, session_date)
+            if dst is None:
+                continue
             atomic_copy_file(src, dst)
             logger.info("Synced %s -> %s", src.name, dst)
