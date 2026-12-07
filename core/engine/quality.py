@@ -22,11 +22,25 @@ _QUALITY_STREAMS = ("ws_index_price", "rest_bars_1m", "rest_dealer_gex")
 class SessionQualityChecker:
     """Inspects Hive-partitioned Parquet streams using a single bounded DuckDB connection."""
 
-    def __init__(self, archive_root: Path | str) -> None:
+    def __init__(
+        self,
+        archive_root: Path | str,
+        *,
+        con: duckdb.DuckDBPyConnection | None = None,
+    ) -> None:
         self.archive_root = Path(archive_root)
-        self._con: duckdb.DuckDBPyConnection | None = duckdb.connect(database=":memory:")
-        self._con.execute("SET memory_limit='8GB'")
-        self._con.execute("SET preserve_insertion_order=false")
+        self._owns_con = con is None
+        if con is None:
+            opened = duckdb.connect(database=":memory:")
+            try:
+                opened.execute("SET memory_limit='8GB'")
+                opened.execute("SET preserve_insertion_order=false")
+            except Exception:
+                opened.close()
+                raise
+            self._con: duckdb.DuckDBPyConnection | None = opened
+        else:
+            self._con = con
 
     def __enter__(self) -> SessionQualityChecker:
         return self
@@ -35,9 +49,10 @@ class SessionQualityChecker:
         self.close()
 
     def close(self) -> None:
-        """Close the underlying DuckDB connection cleanly."""
+        """Close the underlying DuckDB connection cleanly when owned by this instance."""
         if self._con is not None:
-            self._con.close()
+            if self._owns_con:
+                self._con.close()
             self._con = None
 
     def _require_con(self) -> duckdb.DuckDBPyConnection:

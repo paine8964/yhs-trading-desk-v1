@@ -341,6 +341,9 @@ class ParquetReplayFeed:
         session_date: str,
         tickers: tuple[str, ...] = DEFAULT_CORE_TICKERS,
         chunk_minutes: int = 15,
+        *,
+        con: duckdb.DuckDBPyConnection | None = None,
+        duck_lock: threading.RLock | None = None,
     ) -> None:
         self.archive_root = Path(archive_root)
         self.engine = engine
@@ -348,10 +351,19 @@ class ParquetReplayFeed:
         self.tickers = tuple(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))
         self._chunk_minutes = max(1, int(chunk_minutes))
 
-        self._con: duckdb.DuckDBPyConnection | None = duckdb.connect(database=":memory:")
-        self._con.execute("SET memory_limit='8GB'")
-        self._con.execute("SET preserve_insertion_order=false")
-        self._duck_lock = threading.RLock()
+        self._owns_con = con is None
+        if con is None:
+            opened = duckdb.connect(database=":memory:")
+            try:
+                opened.execute("SET memory_limit='8GB'")
+                opened.execute("SET preserve_insertion_order=false")
+            except Exception:
+                opened.close()
+                raise
+            self._con: duckdb.DuckDBPyConnection | None = opened
+        else:
+            self._con = con
+        self._duck_lock = duck_lock if duck_lock is not None else threading.RLock()
 
         self._loaded = False
         self._globs: dict[str, str | None] = {}
@@ -373,10 +385,11 @@ class ParquetReplayFeed:
         self.close()
 
     def close(self) -> None:
-        """Close the underlying DuckDB connection cleanly."""
+        """Close the underlying DuckDB connection cleanly when owned by this instance."""
         with self._duck_lock:
             if self._con is not None:
-                self._con.close()
+                if self._owns_con:
+                    self._con.close()
                 self._con = None
 
     def _require_con(self) -> duckdb.DuckDBPyConnection:

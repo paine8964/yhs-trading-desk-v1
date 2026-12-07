@@ -9,7 +9,9 @@ from unittest.mock import patch
 import duckdb
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
+from core.engine.feeds import ParquetReplayFeed
 from core.engine.schemas import SignalEvent
 from web.server import create_app
 
@@ -345,4 +347,168 @@ def test_web_main_cli_invokes_uvicorn(tmp_path: Path) -> None:
     ctrl = captured["app"].state.controller  # type: ignore[attr-defined]
     assert ctrl.session_date == "2026-12-08"
     assert ctrl.speed_ref["speed"] == pytest.approx(10.0)
+
+
+def test_synthetic_sessions_single_duckdb_connection_and_live_seek_switch(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    _write_synthetic_session(archive, "2026-12-08")
+    _write_synthetic_session(archive, "2026-12-09")
+
+    real_connect = duckdb.connect
+    connect_calls = 0
+
+    def _counting_connect(*args: object, **kwargs: object) -> duckdb.DuckDBPyConnection:
+        nonlocal connect_calls
+        connect_calls += 1
+        return real_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+    with patch("web.server.duckdb.connect", side_effect=_counting_connect):
+        app = create_app(
+            archive_root=archive,
+            initial_mode="replay",
+            initial_date="2026-12-08",
+            initial_speed=60.0,
+            auto_start=False,
+        )
+        with TestClient(app) as client:
+            controller = app.state.controller
+            r_sess = client.get("/api/sessions")
+            assert r_sess.status_code == 200
+            dates = [s["session_date"] for s in r_sess.json()["sessions"]]
+            assert dates == ["2026-12-08", "2026-12-09"]
+
+            # Start active (unpaused) replay on 2026-12-08
+            r_play = client.post(
+                "/api/playback",
+                json={"mode": "replay", "session_date": "2026-12-08", "paused": False, "speed": 60.0},
+            )
+            assert r_play.status_code == 200
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                st = client.get("/api/state?ticker=SPX&tf_min=1").json()
+                if st["playback"]["events_processed"] > 0:
+                    break
+                time.sleep(0.05)
+            assert st["playback"]["events_processed"] > 0
+
+            # Query /api/sessions while replay feed is actively running
+            r_sess2 = client.get("/api/sessions")
+            assert r_sess2.status_code == 200
+            assert len(r_sess2.json()["sessions"]) == 2
+
+            # Seek while replay is actively running (paused=False)
+            r_seek = client.post(
+                "/api/playback",
+                json={"seek_et": "09:32", "paused": False},
+            )
+            assert r_seek.status_code == 200
+            assert r_seek.json()["paused"] is False
+            assert r_seek.json()["events_processed"] > 0
+
+            # Switch session while replay is actively running (paused=False)
+            r_switch = client.post(
+                "/api/playback",
+                json={"mode": "replay", "session_date": "2026-12-09", "seek_et": "09:33", "paused": False},
+            )
+            assert r_switch.status_code == 200
+            assert r_switch.json()["session_date"] == "2026-12-09"
+            assert r_switch.json()["paused"] is False
+
+            before_bad = client.get("/api/state?ticker=SPX&tf_min=1").json()
+            assert len(before_bad["candles"]) >= 3
+
+            # Invalid seek_et fails 422 without wiping active engine/session state
+            r_bad_seek = client.post(
+                "/api/playback",
+                json={"mode": "replay", "session_date": "2026-12-08", "seek_et": "25:99"},
+            )
+            assert r_bad_seek.status_code == 422
+            after_bad = client.get("/api/state?ticker=SPX&tf_min=1").json()
+            assert after_bad["playback"]["session_date"] == "2026-12-09"
+            assert len(after_bad["candles"]) >= len(before_bad["candles"])
+            assert after_bad["playback"]["events_processed"] >= before_bad["playback"]["events_processed"]
+
+            assert connect_calls == 1
+        assert controller._duck_con is None
+
+
+def test_ws_invalid_handshake_params_and_clean_disconnect(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    _write_synthetic_session(archive, "2026-12-08")
+    app = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        initial_date="2026-12-08",
+        auto_start=False,
+    )
+    with TestClient(app) as client:
+        controller = app.state.controller
+        for bad_query in ("tf_min=99", "flow_win=bad", "delta_win=999"):
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                with client.websocket_connect(f"/ws/stream?{bad_query}"):
+                    pass
+            assert exc_info.value.code == 1008
+
+        with client.websocket_connect("/ws/stream?ticker=SPX&tf_min=1") as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "state"
+            assert len(controller._clients) == 1
+
+        deadline = time.monotonic() + 1.0
+        while controller._clients and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(controller._clients) == 0
+
+
+def test_startup_and_reload_error_cleanup(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    _write_synthetic_session(archive, "2026-12-08")
+
+    # 1) Startup failure cleans up broadcaster task and DuckDB connection
+    app_start_fail = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        initial_date="2026-12-08",
+        auto_start=True,
+    )
+    with patch.object(ParquetReplayFeed, "load", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            with TestClient(app_start_fail):
+                pass
+    ctrl1 = app_start_fail.state.controller
+    assert ctrl1._broadcaster_task is None
+    assert ctrl1._replay_feed is None
+    assert ctrl1._duck_con is None
+
+    # 2) Reload failure closes transient ParquetReplayFeed and leaves _replay_feed as None
+    app_reload_fail = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        initial_date="2026-12-08",
+        auto_start=False,
+    )
+    close_calls = 0
+    real_close = ParquetReplayFeed.close
+
+    def _tracked_close(self: ParquetReplayFeed) -> None:
+        nonlocal close_calls
+        close_calls += 1
+        real_close(self)
+
+    with TestClient(app_reload_fail, raise_server_exceptions=False) as client:
+        ctrl2 = app_reload_fail.state.controller
+        with (
+            patch.object(ParquetReplayFeed, "load", side_effect=RuntimeError("reload boom")),
+            patch.object(ParquetReplayFeed, "close", new=_tracked_close),
+        ):
+            r = client.post(
+                "/api/playback",
+                json={"mode": "replay", "session_date": "2026-12-08", "paused": True},
+            )
+            assert r.status_code == 500
+        assert close_calls == 1
+        assert ctrl2._replay_feed is None
+    assert ctrl2._duck_con is None
+
 

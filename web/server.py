@@ -7,11 +7,14 @@ import json
 import logging
 import os
 import re
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+
+import duckdb
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, WebSocketException, status
 from fastapi.responses import FileResponse, JSONResponse
@@ -95,6 +98,15 @@ def _session_has_data(archive_root: Path, session_date: str) -> bool:
     return False
 
 
+def _validate_seek_et(seek_et: str, session_date: str = "2000-01-01") -> str:
+    raw = seek_et.strip()
+    if not _SEEK_ET_RE.match(raw):
+        raise ValueError(f"seek_et must be HH:MM or HH:MM:SS ET, got {seek_et!r}")
+    fmt = "%Y-%m-%d %H:%M:%S" if len(raw.split(":")) == 3 else "%Y-%m-%d %H:%M"
+    datetime.strptime(f"{session_date} {raw}", fmt)
+    return raw
+
+
 class PlaybackRequest(BaseModel):
     """Control payload for POST /api/playback."""
 
@@ -154,6 +166,8 @@ class WarRoomController:
         self.broadcast_interval_sec: float = max(0.05, float(broadcast_interval_sec))
 
         self._quality_cache: dict[str, dict[str, Any]] = {}
+        self._duck_lock = threading.RLock()
+        self._duck_con: duckdb.DuckDBPyConnection | None = None
         self._replay_feed: ParquetReplayFeed | None = None
         self._live_feed: RelayLiveFeed | None = None
         self._feed_task: asyncio.Task[None] | None = None
@@ -166,6 +180,25 @@ class WarRoomController:
         self._stop_broadcaster: asyncio.Event | None = None
         self._broadcaster_task: asyncio.Task[None] | None = None
         self._last_broadcast_mono: float = -1e9
+
+    def _get_or_create_duckdb(self) -> duckdb.DuckDBPyConnection:
+        with self._duck_lock:
+            if self._duck_con is None:
+                opened = duckdb.connect(database=":memory:")
+                try:
+                    opened.execute("SET memory_limit='8GB'")
+                    opened.execute("SET preserve_insertion_order=false")
+                except Exception:
+                    opened.close()
+                    raise
+                self._duck_con = opened
+            return self._duck_con
+
+    def _close_duckdb(self) -> None:
+        with self._duck_lock:
+            if self._duck_con is not None:
+                self._duck_con.close()
+                self._duck_con = None
 
     async def start(self) -> None:
         """Initialize async primitives, start the <= 4 Hz broadcaster, and optionally start the feed."""
@@ -196,13 +229,20 @@ class WarRoomController:
                         )
                     self.session_date = target_date
                     await self.get_session_quality(target_date, "SPX")
+                    con = await asyncio.to_thread(self._get_or_create_duckdb)
                     feed = ParquetReplayFeed(
                         self.archive_root,
                         self.engine,
                         session_date=target_date,
                         tickers=self.tickers,
+                        con=con,
+                        duck_lock=self._duck_lock,
                     )
-                    await asyncio.to_thread(feed.load)
+                    try:
+                        await asyncio.to_thread(feed.load)
+                    except BaseException:
+                        await asyncio.to_thread(feed.close)
+                        raise
                     self._replay_feed = feed
                     self._start_replay_task_unlocked(feed)
             else:
@@ -241,6 +281,7 @@ class WarRoomController:
             except Exception:
                 pass
         self._clients.clear()
+        await asyncio.to_thread(self._close_duckdb)
 
     async def _stop_feed_unlocked(self) -> None:
         if self._feed_stop is not None:
@@ -300,8 +341,10 @@ class WarRoomController:
         norm_ticker = _normalize_ticker(ticker)
 
         def _scan() -> list[dict[str, Any]]:
-            with SessionQualityChecker(self.archive_root) as checker:
-                return [to_dict(r) for r in checker.list_sessions(ticker=norm_ticker)]
+            with self._duck_lock:
+                con = self._get_or_create_duckdb()
+                with SessionQualityChecker(self.archive_root, con=con) as checker:
+                    return [to_dict(r) for r in checker.list_sessions(ticker=norm_ticker)]
 
         reports = await asyncio.to_thread(_scan)
         if norm_ticker == "SPX":
@@ -321,8 +364,10 @@ class WarRoomController:
             return self._quality_cache[session_date]
 
         def _inspect() -> dict[str, Any]:
-            with SessionQualityChecker(self.archive_root) as checker:
-                return to_dict(checker.inspect_session(session_date, ticker=norm_ticker))
+            with self._duck_lock:
+                con = self._get_or_create_duckdb()
+                with SessionQualityChecker(self.archive_root, con=con) as checker:
+                    return to_dict(checker.inspect_session(session_date, ticker=norm_ticker))
 
         report = await asyncio.to_thread(_inspect)
         if norm_ticker == "SPX":
@@ -375,16 +420,20 @@ class WarRoomController:
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"session_date must be YYYY-MM-DD, got {req.session_date!r}",
             )
-        if req.seek_et is not None and not _SEEK_ET_RE.match(req.seek_et.strip()):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"seek_et must be HH:MM or HH:MM:SS ET, got {req.seek_et!r}",
-            )
+        seek_et_clean: str | None = None
+        if req.seek_et is not None:
+            try:
+                seek_et_clean = _validate_seek_et(req.seek_et)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
 
         assert self._lifecycle_lock is not None
         async with self._lifecycle_lock:
             target_mode = req.mode or self.mode
-            if target_mode == "live" and req.seek_et is not None:
+            if target_mode == "live" and seek_et_clean is not None:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="seek_et is only supported in replay mode",
@@ -398,15 +447,8 @@ class WarRoomController:
                 or (target_mode == "live" and self._live_feed is None)
             )
 
-            if req.speed is not None:
-                self.speed_ref["speed"] = max(0.1, float(req.speed))
-            if req.paused is not None:
-                self.paused = bool(req.paused)
-                if self._paused_event is not None:
-                    if self.paused:
-                        self._paused_event.set()
-                    else:
-                        self._paused_event.clear()
+            next_speed = max(0.1, float(req.speed)) if req.speed is not None else self.speed_ref["speed"]
+            next_paused = bool(req.paused) if req.paused is not None else self.paused
 
             if need_reinit:
                 if target_mode == "replay":
@@ -424,31 +466,52 @@ class WarRoomController:
                             status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"Session archive not found: {target_date}",
                         )
-
-                    await self._stop_feed_unlocked()
-                    self.engine.reset()
-                    self.mode = "replay"
-                    self.session_date = target_date
-                    await self.get_session_quality(target_date, "SPX")
-
-                    feed = ParquetReplayFeed(
-                        self.archive_root,
-                        self.engine,
-                        session_date=target_date,
-                        tickers=self.tickers,
-                    )
-                    await asyncio.to_thread(feed.load)
-                    self._replay_feed = feed
-
-                    if req.seek_et is not None:
+                    if seek_et_clean is not None:
                         try:
-                            await asyncio.to_thread(feed.seek_et, req.seek_et.strip())
+                            _validate_seek_et(seek_et_clean, target_date)
                         except ValueError as exc:
                             raise HTTPException(
                                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 detail=str(exc),
                             ) from exc
 
+                    await self._stop_feed_unlocked()
+                    self.engine.reset()
+                    self.mode = "replay"
+                    self.session_date = target_date
+                    self.speed_ref["speed"] = next_speed
+                    self.paused = next_paused
+                    if self._paused_event is not None:
+                        if self.paused:
+                            self._paused_event.set()
+                        else:
+                            self._paused_event.clear()
+
+                    await self.get_session_quality(target_date, "SPX")
+                    con = await asyncio.to_thread(self._get_or_create_duckdb)
+                    feed = ParquetReplayFeed(
+                        self.archive_root,
+                        self.engine,
+                        session_date=target_date,
+                        tickers=self.tickers,
+                        con=con,
+                        duck_lock=self._duck_lock,
+                    )
+                    try:
+                        await asyncio.to_thread(feed.load)
+                        if seek_et_clean is not None:
+                            await asyncio.to_thread(feed.seek_et, seek_et_clean)
+                    except ValueError as exc:
+                        await asyncio.to_thread(feed.close)
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=str(exc),
+                        ) from exc
+                    except BaseException:
+                        await asyncio.to_thread(feed.close)
+                        raise
+
+                    self._replay_feed = feed
                     if self.auto_start or not self.paused:
                         self._start_replay_task_unlocked(feed)
                 else:
@@ -456,6 +519,14 @@ class WarRoomController:
                     self.engine.reset()
                     self.mode = "live"
                     self.session_date = req_date
+                    self.speed_ref["speed"] = next_speed
+                    self.paused = next_paused
+                    if self._paused_event is not None:
+                        if self.paused:
+                            self._paused_event.set()
+                        else:
+                            self._paused_event.clear()
+
                     feed = RelayLiveFeed(
                         hub_url=self.hub_url,
                         engine=self.engine,
@@ -466,19 +537,34 @@ class WarRoomController:
                     self._start_live_task_unlocked(feed)
             else:
                 if target_mode == "replay" and self._replay_feed is not None:
-                    if req.seek_et is not None:
+                    if seek_et_clean is not None:
                         try:
+                            _validate_seek_et(seek_et_clean, self._replay_feed.session_date)
                             await asyncio.to_thread(
-                                self._replay_feed.seek_et, req.seek_et.strip()
+                                self._replay_feed.seek_et, seek_et_clean
                             )
                         except ValueError as exc:
                             raise HTTPException(
                                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 detail=str(exc),
                             ) from exc
+                    self.speed_ref["speed"] = next_speed
+                    self.paused = next_paused
+                    if self._paused_event is not None:
+                        if self.paused:
+                            self._paused_event.set()
+                        else:
+                            self._paused_event.clear()
                     if self._feed_task is None and not self.paused:
                         self._start_replay_task_unlocked(self._replay_feed)
                 elif target_mode == "live" and self._live_feed is not None:
+                    self.speed_ref["speed"] = next_speed
+                    self.paused = next_paused
+                    if self._paused_event is not None:
+                        if self.paused:
+                            self._paused_event.set()
+                        else:
+                            self._paused_event.clear()
                     if self._feed_task is None:
                         self._start_live_task_unlocked(self._live_feed)
 
@@ -613,8 +699,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        await controller.start()
         try:
+            await controller.start()
             yield
         finally:
             await controller.stop()
