@@ -21,6 +21,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -29,11 +30,20 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
+from collector.bootstrap_cache import RelayBootstrapCache
 from collector.config import CollectorConfig, today_et_str
 
 logger = logging.getLogger(__name__)
 
-SNAPSHOT_CHANNELS = frozenset({"dealer_gex", "dealer_heatmap", "chain_greeks"})
+SNAPSHOT_CHANNELS = frozenset(
+    {
+        "dealer_gex",
+        "dealer_heatmap",
+        "chain_greeks",
+        "chain_snapshot",
+        "darkpool_levels",
+    }
+)
 ALLOWED_TODAY_STREAMS = frozenset(
     {
         "ws_index_price",
@@ -42,12 +52,45 @@ ALLOWED_TODAY_STREAMS = frozenset(
         "rest_dealer_gex",
         "rest_dealer_heatmap",
         "rest_chain_greeks",
+        "rest_chain_snapshot",
+        "rest_darkpool_levels",
     }
 )
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _read_today_tail(jsonl_path: Path, tail_n: int, ticker_filter: str = "") -> str:
+    """Read tail_n lines from a daily JSONL file with optional case-insensitive ticker filter."""
+    if not jsonl_path.exists():
+        return ""
+    if not ticker_filter:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+            return "".join(deque(fh, maxlen=tail_n))
+
+    tk_upper = ticker_filter.upper()
+    matched: deque[str] = deque(maxlen=tail_n)
+    with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if tk_upper not in line.upper():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                matched.append(line)
+                continue
+            if isinstance(obj, dict):
+                tk_val = (
+                    obj.get("ticker")
+                    or obj.get("underlying_symbol")
+                    or obj.get("underlying")
+                )
+                if tk_val is not None and str(tk_val).upper() != tk_upper:
+                    continue
+            matched.append(line)
+    return "".join(matched)
 
 
 @dataclass
@@ -64,9 +107,13 @@ class ThinRelayHub:
         self._config = config
         self._clients: dict[int, _ClientSub] = {}
         self._next_client_id: int = 1
+        self._seq: int = 0
         self._latest_snapshots: dict[tuple[str, str], dict[str, Any]] = {}
         self._published_counts: dict[str, int] = {}
         self._dropped_frames: int = 0
+        self._bootstrap: RelayBootstrapCache | None = (
+            RelayBootstrapCache() if config.relay_bootstrap_enabled else None
+        )
 
     @property
     def client_count(self) -> int:
@@ -79,12 +126,16 @@ class ThinRelayHub:
     def publish(
         self, channel: str, data: dict[str, Any], *, ticker: str = ""
     ) -> None:
-        """Non-blocking fan-out of a standard snake_case envelope to all clients."""
+        """Non-blocking fan-out of a standard snake_case envelope to matching clients."""
+        self._seq += 1
+        seq = self._seq
+        ts_utc = _utc_now_iso()
         norm_ticker = ticker.upper() if ticker else ""
         envelope = {
+            "seq": seq,
             "channel": channel,
             "ticker": norm_ticker,
-            "ts_utc": _utc_now_iso(),
+            "ts_utc": ts_utc,
             "data": data,
         }
         self._published_counts[channel] = self._published_counts.get(channel, 0) + 1
@@ -92,7 +143,19 @@ class ThinRelayHub:
         if channel in SNAPSHOT_CHANNELS and norm_ticker:
             self._latest_snapshots[(channel, norm_ticker)] = envelope
 
+        if self._bootstrap is not None:
+            self._bootstrap.ingest(channel, norm_ticker, data, ts_utc, seq)
+
         if not self._clients:
+            return
+
+        matching_subs = [
+            sub
+            for sub in list(self._clients.values())
+            if (not sub.channels or channel in sub.channels)
+            and (not sub.tickers or not norm_ticker or norm_ticker in sub.tickers)
+        ]
+        if not matching_subs:
             return
 
         try:
@@ -101,11 +164,7 @@ class ThinRelayHub:
             logger.exception("Relay failed to serialize frame for channel=%s", channel)
             return
 
-        for sub in list(self._clients.values()):
-            if sub.channels and channel not in sub.channels:
-                continue
-            if sub.tickers and norm_ticker and norm_ticker not in sub.tickers:
-                continue
+        for sub in matching_subs:
             if sub.queue.full():
                 try:
                     sub.queue.get_nowait()
@@ -149,7 +208,7 @@ class ThinRelayHub:
         )
         return Response(status.value, status.phrase, headers, raw)
 
-    def _process_request(
+    async def _process_request(
         self, _connection: ServerConnection, request: Request
     ) -> Response | None:
         if not self._is_authorized(request):
@@ -170,10 +229,12 @@ class ThinRelayHub:
                 {
                     "status": "ok",
                     "session_date": today_et_str(),
+                    "seq": self._seq,
                     "clients": len(self._clients),
                     "published_counts": dict(self._published_counts),
                     "dropped_frames": self._dropped_frames,
                     "snapshots_cached": len(self._latest_snapshots),
+                    "bootstrap_enabled": self._bootstrap is not None,
                     "ts_utc": _utc_now_iso(),
                 },
             )
@@ -189,6 +250,24 @@ class ThinRelayHub:
                 },
             )
 
+        if path == "/bootstrap" or path.startswith("/bootstrap/"):
+            ticker = (
+                "SPX"
+                if path == "/bootstrap"
+                else path.removeprefix("/bootstrap/").strip().upper()
+            )
+            if "/" in ticker:
+                return self._json_response(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            if not ticker:
+                ticker = "SPX"
+            if self._bootstrap is None:
+                return self._json_response(
+                    HTTPStatus.OK, {"enabled": False, "ticker": ticker}
+                )
+            payload = self._bootstrap.export_bootstrap(ticker)
+            payload["enabled"] = True
+            return self._json_response(HTTPStatus.OK, payload)
+
         if path.startswith("/today/"):
             stream_name = path.removeprefix("/today/")
             if stream_name not in ALLOWED_TODAY_STREAMS:
@@ -201,6 +280,7 @@ class ThinRelayHub:
                 )
             query = parse_qs(parsed.query)
             session_date = query.get("date", [today_et_str()])[0]
+            ticker_filter = query.get("ticker", [""])[0].strip().upper()
             tail_raw = query.get("tail", ["2000"])[0]
             try:
                 tail_n = max(1, min(int(tail_raw), 20000))
@@ -208,13 +288,11 @@ class ThinRelayHub:
                 tail_n = 2000
 
             jsonl_path = self._config.data_dir / "raw" / session_date / f"{stream_name}.jsonl"
-            if not jsonl_path.exists():
-                return self._text_response(HTTPStatus.OK, "")
-
             try:
-                with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
-                    tail_lines = deque(fh, maxlen=tail_n)
-                return self._text_response(HTTPStatus.OK, "".join(tail_lines))
+                content = await asyncio.to_thread(
+                    _read_today_tail, jsonl_path, tail_n, ticker_filter
+                )
+                return self._text_response(HTTPStatus.OK, content)
             except OSError as exc:
                 return self._json_response(
                     HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
@@ -315,7 +393,7 @@ class ThinRelayHub:
             max_size=4 * 1024 * 1024,
         ):
             logger.info(
-                "Thin Relay Data Hub listening on ws://%s:%d/relay (HTTP: /health, /snapshots, /today/{stream})",
+                "Thin Relay Data Hub listening on ws://%s:%d/relay (HTTP: /health, /snapshots, /bootstrap/{ticker}, /today/{stream})",
                 host,
                 port,
             )

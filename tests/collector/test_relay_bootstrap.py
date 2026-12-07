@@ -1,0 +1,416 @@
+"""Tests for ThinRelayHub v0.5 pre-filtering, monotonic seq, async /today, RelayBootstrapCache, and option-quotes symbol builder."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from websockets.datastructures import Headers
+from websockets.http11 import Request
+
+from collector.bootstrap_cache import RelayBootstrapCache
+from collector.config import load_config, today_et_str
+from collector.relay import ThinRelayHub, _ClientSub
+
+
+def test_bootstrap_cache_lru_incremental_dedup_and_30s_active_export() -> None:
+    cache = RelayBootstrapCache(max_lru=100, active_export_sec=30.0)
+    # Seed chain delta lookup for 7300C
+    cache.ingest(
+        "chain_snapshot",
+        "SPX",
+        {
+            "ticker": "SPX",
+            "expiration": "2026-12-07",
+            "data": {
+                "underlying_price_usd": 7300.0,
+                "contracts": [
+                    {
+                        "strike_usd": 7300.0,
+                        "right": "C",
+                        "delta": 0.50,
+                        "implied_vol_pct": 0.25,
+                    }
+                ],
+            },
+        },
+        "2026-12-07T15:00:00.000Z",
+        seq=1,
+    )
+    # Initial flow aggregate_id: 10 contracts, $10,000
+    cache.ingest(
+        "flow",
+        "SPX",
+        {
+            "aggregate_id": "agg-1",
+            "kind": "order",
+            "min_dte": 0,
+            "right": "C",
+            "side": "at_ask",
+            "min_strike_usd": 7300.0,
+            "max_strike_usd": 7300.0,
+            "contracts": 10,
+            "premium_usd": 10000,
+            "underlying_price_usd": 7300.0,
+            "occurred_at": "2026-12-07T15:00:10.000Z",
+        },
+        "2026-12-07T15:00:10.200Z",
+        seq=2,
+    )
+    # Follow-up update on SAME aggregate_id: cumulative 15 contracts, $16,000 (delta = +5, +$6,000)
+    cache.ingest(
+        "flow",
+        "SPX",
+        {
+            "aggregate_id": "agg-1",
+            "kind": "order",
+            "min_dte": 0,
+            "right": "C",
+            "side": "at_ask",
+            "min_strike_usd": 7300.0,
+            "max_strike_usd": 7300.0,
+            "contracts": 15,
+            "premium_usd": 16000,
+            "underlying_price_usd": 7300.0,
+            "occurred_at": "2026-12-07T15:00:12.000Z",
+        },
+        "2026-12-07T15:00:12.200Z",
+        seq=3,
+    )
+    # Stale old aggregate_id >30s earlier should NOT be exported in active_aggregate_ids
+    cache.ingest(
+        "flow",
+        "SPX",
+        {
+            "aggregate_id": "agg-2",
+            "kind": "order",
+            "min_dte": 0,
+            "right": "P",
+            "side": "at_bid",
+            "min_strike_usd": 7295.0,
+            "max_strike_usd": 7295.0,
+            "contracts": 5,
+            "premium_usd": 5000,
+            "underlying_price_usd": 7300.0,
+            "occurred_at": "2026-12-07T15:01:00.000Z",
+        },
+        "2026-12-07T15:01:00.200Z",
+        seq=4,
+    )
+
+    boot = cache.export_bootstrap("SPX")
+    assert boot["last_seq"] == 4
+    row_7300 = boot["flow_ladder_0dte"]["7300.0"]
+    assert row_7300["call_contracts"] == 15
+    assert row_7300["call_prem_usd"] == 16000.0
+    assert "agg-2" in boot["active_aggregate_ids"]
+    assert "agg-1" not in boot["active_aggregate_ids"]
+    assert len(boot["flow_minute_buckets"]) >= 2
+    assert boot["delta_thrust_session"]["7300.0"] > 0
+    assert boot["delta_thrust_15m"]["7300.0"] > 0
+
+
+def test_relay_skips_json_dumps_when_no_client_matches_ticker(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "YHS_WS_API_KEY=sk_live_w\nYHS_REST_API_KEY=sk_live_r\n", encoding="utf-8"
+    )
+    hub = ThinRelayHub(load_config(env_file))
+    # Add a subscriber listening ONLY to SPX
+    hub._clients[1] = _ClientSub(
+        queue=asyncio.Queue(maxsize=10),
+        channels=frozenset(),
+        tickers=frozenset({"SPX"}),
+    )
+    with patch("collector.relay.json.dumps", wraps=json.dumps) as spy_dumps:
+        hub.publish("flow", {"ticker": "AAPL", "premium_usd": 500}, ticker="AAPL")
+        assert spy_dumps.call_count == 0
+        hub.publish("flow", {"ticker": "SPX", "premium_usd": 500}, ticker="SPX")
+        assert spy_dumps.call_count == 1
+    msg = json.loads(hub._clients[1].queue.get_nowait())
+    assert msg["seq"] == 2
+
+
+def test_bootstrap_cache_darkpool_levels_cached_and_exported() -> None:
+    cache = RelayBootstrapCache()
+    cache.ingest(
+        "darkpool_levels",
+        "SPY",
+        {
+            "_polled_at": "2026-12-07T15:05:00.000Z",
+            "ticker": "SPY",
+            "data": {"ticker": "SPY", "levels": [{"price_usd": 605.0, "volume": 250000}]},
+        },
+        "2026-12-07T15:05:00.100Z",
+        seq=10,
+    )
+    cache.ingest(
+        "darkpool_levels",
+        "TSLA",
+        {
+            "_polled_at": "2026-12-07T15:05:01.000Z",
+            "ticker": "TSLA",
+            "data": {"ticker": "TSLA", "levels": [{"price_usd": 390.0, "volume": 90000}]},
+        },
+        "2026-12-07T15:05:01.100Z",
+        seq=11,
+    )
+    boot = cache.export_bootstrap("SPX")
+    assert "latest_darkpool_levels" in boot
+    assert "SPY" in boot["latest_darkpool_levels"]
+    assert "TSLA" in boot["latest_darkpool_levels"]
+    assert boot["latest_darkpool_levels"]["SPY"]["data"]["levels"][0]["price_usd"] == 605.0
+
+
+def test_bootstrap_cache_et_date_rollover_resets_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current_day = {"d": "2026-12-07"}
+    monkeypatch.setattr("collector.bootstrap_cache.today_et_str", lambda: current_day["d"])
+
+    cache = RelayBootstrapCache()
+    cache.ingest(
+        "index_price",
+        "SPX",
+        {"ticker": "SPX", "index_points": 7300.0, "as_of": "2026-12-07T15:00:00Z"},
+        "2026-12-07T15:00:00.100Z",
+        seq=1,
+    )
+    cache.ingest(
+        "darkpool_levels",
+        "SPY",
+        {"ticker": "SPY", "data": {"levels": [{"price_usd": 605.0}]}},
+        "2026-12-07T15:00:05.000Z",
+        seq=2,
+    )
+    assert len(cache.export_bootstrap("SPX")["bars_1m"]) == 1
+
+    # Roll over to next ET trading day
+    current_day["d"] = "2026-12-08"
+    boot_next = cache.export_bootstrap("SPX")
+    assert boot_next["session_date"] == "2026-12-08"
+    assert boot_next["bars_1m"] == []
+    assert boot_next["flow_ladder_0dte"] == {}
+    assert boot_next["latest_darkpool_levels"] == {}
+
+
+def test_bootstrap_cache_caps_vwap_outlier_filter_and_whales() -> None:
+    cache = RelayBootstrapCache(max_lru=5, active_export_sec=30.0)
+
+    # Test LRU cap at max_lru=5
+    for i in range(8):
+        cache.ingest(
+            "flow",
+            "SPX",
+            {
+                "aggregate_id": f"agg-{i}",
+                "kind": "order",
+                "min_dte": 0,
+                "right": "C",
+                "side": "at_ask",
+                "min_strike_usd": 7300.0,
+                "max_strike_usd": 7300.0,
+                "contracts": 1,
+                "premium_usd": 1000,
+                "underlying_price_usd": 7300.0,
+                "occurred_at": f"2026-12-07T15:00:{10 + i:02d}.000Z",
+            },
+            f"2026-12-07T15:00:{10 + i:02d}.100Z",
+            seq=i + 1,
+        )
+
+    # Test bars_1m cap at 480 & GEX history cap at 120 & recent_whales cap at 200
+    for m in range(500):
+        hh = 9 + (30 + m) // 60
+        mm = (30 + m) % 60
+        # 2026-12-07 is EST (UTC-5), so 09:30 ET = 14:30 UTC
+        utc_hh = hh + 5
+        ts_str = f"2026-12-07T{utc_hh:02d}:{mm:02d}:00Z"
+        cache.ingest(
+            "index_price",
+            "SPX",
+            {"ticker": "SPX", "index_points": 7300.0 + m * 0.1, "as_of": ts_str},
+            ts_str,
+            seq=100 + m,
+        )
+
+    for g in range(130):
+        cache.ingest(
+            "dealer_gex",
+            "SPX",
+            {
+                "_polled_at": f"2026-12-07T15:{g % 60:02d}:00Z",
+                "ticker": "SPX",
+                "data": {"spot_usd": 7300.0, "summary": {"total_gex_usd": 1000.0 + g}},
+            },
+            f"2026-12-07T15:{g % 60:02d}:00Z",
+            seq=1000 + g,
+        )
+
+    for w in range(210):
+        cache.ingest(
+            "flow",
+            "SPX",
+            {
+                "aggregate_id": f"whale-{w}",
+                "kind": "order",
+                "min_dte": 0,
+                "right": "C",
+                "side": "at_ask",
+                "min_strike_usd": 7300.0,
+                "max_strike_usd": 7300.0,
+                "contracts": 20,
+                "premium_usd": 30000,
+                "has_sweep": False,
+                "underlying_price_usd": 7300.0,
+                "occurred_at": "2026-12-07T15:10:00.000Z",
+            },
+            "2026-12-07T15:10:00.100Z",
+            seq=2000 + w,
+        )
+
+    # SPY RTH VWAP + outlier rejection (±0.5%)
+    for k in range(6):
+        cache.ingest(
+            "stock_trades",
+            "SPY",
+            {"ticker": "SPY", "price_usd": 600.0, "size": 100, "reported_at": f"2026-12-07T15:00:{k:02d}Z"},
+            f"2026-12-07T15:00:{k:02d}Z",
+            seq=3000 + k,
+        )
+    # Outlier spike (+20% = 720.0) should be ignored in SPY VWAP
+    cache.ingest(
+        "stock_trades",
+        "SPY",
+        {"ticker": "SPY", "price_usd": 720.0, "size": 10000, "reported_at": "2026-12-07T15:00:10Z"},
+        "2026-12-07T15:00:10Z",
+        seq=3010,
+    )
+
+    boot = cache.export_bootstrap("SPX")
+    assert len(boot["bars_1m"]) == 480
+    assert len(boot["dealer_gex_history"]) == 120
+    assert len(boot["recent_whales"]) == 200
+    assert len(boot["active_aggregate_ids"]) <= 5
+    assert boot["vwap_state"]["spy_vwap"] == pytest.approx(600.0)
+
+
+@pytest.mark.asyncio
+async def test_relay_async_today_stream_and_bootstrap_endpoints(tmp_path: Path) -> None:
+    session_date = today_et_str()
+    raw_dir = tmp_path / "raw" / session_date
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    flow_file = raw_dir / "ws_flow.jsonl"
+    flow_lines = [
+        json.dumps({"ticker": "AAPL", "premium_usd": 1200, "aggregate_id": "a1"}),
+        json.dumps({"ticker": "SPX", "premium_usd": 50000, "aggregate_id": "s1"}),
+        json.dumps({"ticker": "SPX", "premium_usd": 75000, "aggregate_id": "s2"}),
+    ]
+    flow_file.write_text("\n".join(flow_lines) + "\n", encoding="utf-8")
+
+    snap_file = raw_dir / "rest_chain_snapshot.jsonl"
+    snap_file.write_text(json.dumps({"ticker": "SPX", "contracts": []}) + "\n", encoding="utf-8")
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"YHS_WS_API_KEY=sk_live_w\nYHS_REST_API_KEY=sk_live_r\n"
+        f"DATA_DIR={tmp_path.as_posix()}\n",
+        encoding="utf-8",
+    )
+    hub = ThinRelayHub(load_config(env_file))
+    hub.publish(
+        "darkpool_levels",
+        {"ticker": "SPY", "data": {"levels": [{"price_usd": 601.5, "volume": 1000}]}},
+        ticker="SPY",
+    )
+
+    with patch("collector.relay.asyncio.to_thread", wraps=asyncio.to_thread) as spy_thread:
+        r_today = await hub._process_request(
+            None,  # type: ignore[arg-type]
+            Request(path="/today/ws_flow?ticker=SPX&tail=10", headers=Headers()),
+        )
+        assert r_today is not None
+        assert r_today.status_code == 200
+        assert spy_thread.call_count == 1
+        lines = [ln for ln in r_today.body.decode("utf-8").splitlines() if ln.strip()]
+        assert len(lines) == 2
+        assert all(json.loads(ln)["ticker"] == "SPX" for ln in lines)
+
+    r_snap = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/today/rest_chain_snapshot?tail=5", headers=Headers()),
+    )
+    assert r_snap is not None
+    assert r_snap.status_code == 200
+    assert "SPX" in r_snap.body.decode("utf-8")
+
+    r_dp = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/today/rest_darkpool_levels?tail=5", headers=Headers()),
+    )
+    assert r_dp is not None
+    assert r_dp.status_code == 200
+
+    r_boot = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/bootstrap/SPX", headers=Headers()),
+    )
+    assert r_boot is not None
+    assert r_boot.status_code == 200
+    boot = json.loads(r_boot.body.decode("utf-8"))
+    assert boot["enabled"] is True
+    assert boot["ticker"] == "SPX"
+    assert boot["last_seq"] == 1
+    assert "SPY" in boot["latest_darkpool_levels"]
+
+    r_boot_default = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/bootstrap", headers=Headers()),
+    )
+    assert r_boot_default is not None
+    assert r_boot_default.status_code == 200
+    assert json.loads(r_boot_default.body.decode("utf-8"))["ticker"] == "SPX"
+
+
+@pytest.mark.asyncio
+async def test_relay_bootstrap_disabled_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RELAY_BOOTSTRAP_ENABLED", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"YHS_WS_API_KEY=sk_live_w\nYHS_REST_API_KEY=sk_live_r\n"
+        f"DATA_DIR={tmp_path.as_posix()}\n"
+        f"RELAY_BOOTSTRAP_ENABLED=false\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(env_file)
+    assert cfg.relay_bootstrap_enabled is False
+    hub = ThinRelayHub(cfg)
+    assert hub._bootstrap is None
+
+    hub.publish("index_price", {"ticker": "SPX", "index_points": 7300.0}, ticker="SPX")
+    r_boot = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/bootstrap/SPX", headers=Headers()),
+    )
+    assert r_boot is not None
+    assert r_boot.status_code == 200
+    assert json.loads(r_boot.body.decode("utf-8")) == {"enabled": False, "ticker": "SPX"}
+
+
+def test_spike_option_quotes_symbol_builder() -> None:
+    from tools.spike_option_quotes import build_atm_spxw_symbols
+
+    syms = build_atm_spxw_symbols(7302.3, "2026-12-07", count=6)
+    assert len(syms) == 6
+    assert all(not s.startswith("O:") for s in syms)
+    assert syms[0] == "SPXW261207C07300000"
+    assert syms[1] == "SPXW261207P07300000"
+    assert syms[2] == "SPXW261207C07305000"
+    assert syms[3] == "SPXW261207P07305000"
+    assert syms[4] == "SPXW261207C07295000"
+    assert syms[5] == "SPXW261207P07295000"
