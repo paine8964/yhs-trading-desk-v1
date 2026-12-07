@@ -428,6 +428,7 @@ async def test_relay_live_feed_bootstrap_cutover_and_snapshot_fallback(tmp_path:
             await asyncio.wait_for(feed_task, timeout=2.0)
 
     # Also test graceful fallback to /snapshots when RELAY_BOOTSTRAP_ENABLED=false
+    # AND multi-snapshot out-of-order seq (earlier key updated to higher seq than later keys!)
     env_file2 = tmp_path / ".env2"
     env_file2.write_text(
         f"YHS_WS_API_KEY=sk_live_w\nYHS_REST_API_KEY=sk_live_r\n"
@@ -435,6 +436,41 @@ async def test_relay_live_feed_bootstrap_cutover_and_snapshot_fallback(tmp_path:
         encoding="utf-8",
     )
     hub2 = ThinRelayHub(load_config(env_file2))
+    # 1) Insert ("dealer_gex", "SPX") first at seq=1
+    hub2.publish(
+        "dealer_gex",
+        {
+            "ticker": "SPX",
+            "data": {
+                "snapshot_at": "2026-12-07T14:30:00Z",
+                "spot_usd": 7320.0,
+                "summary": {
+                    "total_gex_usd": 10_000_000.0,
+                    "call_wall_strike_usd": 7350.0,
+                    "put_wall_strike_usd": 7350.0,
+                },
+            },
+        },
+        ticker="SPX",
+    )
+    # 2) Insert ("dealer_heatmap", "SPX") at seq=2
+    hub2.publish(
+        "dealer_heatmap",
+        {
+            "ticker": "SPX",
+            "data": {
+                "generated_at": "2026-12-07T14:30:00Z",
+                "spot_usd": 7320.0,
+                "expirations": ["2026-12-07"],
+                "cells": [
+                    {"strike_usd": 7350.0, "expiration": "2026-12-07", "net_dealer_gex_usd": 200_000_000.0},
+                    {"strike_usd": 7310.0, "expiration": "2026-12-07", "net_dealer_gex_usd": -150_000_000.0},
+                ],
+            },
+        },
+        ticker="SPX",
+    )
+    # 3) Insert ("darkpool_levels", "SPY") at seq=3
     hub2.publish(
         "darkpool_levels",
         {
@@ -443,6 +479,24 @@ async def test_relay_live_feed_bootstrap_cutover_and_snapshot_fallback(tmp_path:
             "data": {"levels": [{"price_usd": 605.0, "off_volume": 100_000}]},
         },
         ticker="SPY",
+    )
+    # 4) Update ("dealer_gex", "SPX") to seq=4 -> _latest_snapshots.values() now yields [seq=4, seq=2, seq=3]!
+    hub2.publish(
+        "dealer_gex",
+        {
+            "ticker": "SPX",
+            "data": {
+                "snapshot_at": "2026-12-07T14:35:00Z",
+                "spot_usd": 7320.0,
+                "summary": {
+                    "total_gex_usd": 12_000_000.0,
+                    "king_strike_usd": 7330.0,
+                    "call_wall_strike_usd": 7350.0,
+                    "put_wall_strike_usd": 7350.0,
+                },
+            },
+        },
+        ticker="SPX",
     )
     ws_frames2: asyncio.Queue[str] = asyncio.Queue()
     transport2 = _hub_mock_transport(hub2)
@@ -457,7 +511,7 @@ async def test_relay_live_feed_bootstrap_cutover_and_snapshot_fallback(tmp_path:
     got_snap = asyncio.Event()
 
     async def _on_upd2(_signals: list) -> None:
-        if eng2.get_state("SPY")["overlays"]["darkpool_levels"]["levels"]:
+        if eng2.last_applied_seq >= 4:
             got_snap.set()
 
     with (
@@ -468,7 +522,12 @@ async def test_relay_live_feed_bootstrap_cutover_and_snapshot_fallback(tmp_path:
         try:
             await asyncio.wait_for(got_snap.wait(), timeout=2.0)
             lvls = eng2.get_state("SPY")["overlays"]["darkpool_levels"]["levels"]
+            assert lvls, "darkpool_levels snapshot with seq=3 was dropped!"
             assert lvls[0]["price_usd"] == pytest.approx(605.0)
+            gex_st = eng2.get_state("SPX")["overlays"]["gex_walls"]
+            assert gex_st["walls_repaired"] is True, "dealer_heatmap snapshot with seq=2 was dropped!"
+            assert gex_st["put_wall"] == pytest.approx(7310.0)
+            assert eng2.last_applied_seq == 4
         finally:
             stop_feed2.set()
             await asyncio.wait_for(feed2_task, timeout=2.0)
@@ -706,3 +765,75 @@ async def test_parquet_replay_feed_async_run_pause_resume(tmp_path: Path) -> Non
         finally:
             stop_ev.set()
             await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_parquet_replay_run_seek_concurrency_race_does_not_overwrite_seek(tmp_path: Path) -> None:
+    import threading
+    import duckdb
+
+    idx_dir = tmp_path / "ws_index_price" / "session_date=2026-12-08"
+    idx_dir.mkdir(parents=True)
+    con = duckdb.connect(":memory:")
+    con.execute(
+        f"""
+        COPY (
+            SELECT 'SPX' AS ticker, ts AS as_of, 7310.0 AS index_points
+            FROM range(TIMESTAMP '2026-12-08 14:30:00', TIMESTAMP '2026-12-08 14:35:00', INTERVAL 1 SECONDS) t(ts)
+        ) TO '{(idx_dir / "part-0.parquet").as_posix()}' (FORMAT PARQUET)
+        """
+    )
+    con.close()
+
+    engine = CoreEngine()
+    stop_ev = asyncio.Event()
+    paused_ev = asyncio.Event()
+    speed_ref = {"speed": 60.0}  # 0.25s tick = +15s per step
+
+    with ParquetReplayFeed(tmp_path, engine, session_date="2026-12-08", tickers=("SPX",)) as feed:
+        feed.load()
+        # Start near 09:33 ET (14:33:00Z), then seek backward to 09:31 ET (14:31:00Z)
+        # right after run() schedules a step into asyncio.to_thread.
+        feed.seek_et("09:33")
+
+        real_to_thread = asyncio.to_thread
+        loop = asyncio.get_running_loop()
+        step_entered = asyncio.Event()
+        allow_step = threading.Event()
+        intercepted = False
+
+        async def _racing_to_thread(fn: object, *args: object, **kwargs: object) -> object:
+            nonlocal intercepted
+            if not intercepted and getattr(fn, "__name__", "") in (
+                "_step_until_collect_signals",
+                "_step_delta_collect_signals",
+            ):
+                intercepted = True
+
+                def _gated() -> object:
+                    loop.call_soon_threadsafe(step_entered.set)
+                    allow_step.wait(timeout=2.0)
+                    return fn(*args, **kwargs)  # type: ignore[misc]
+
+                return await real_to_thread(_gated)
+            return await real_to_thread(fn, *args, **kwargs)  # type: ignore[arg-type]
+
+        with patch("core.engine.feeds.asyncio.to_thread", side_effect=_racing_to_thread):
+            task = asyncio.create_task(feed.run(stop_ev, speed_ref, paused_ev))
+            try:
+                await asyncio.wait_for(step_entered.wait(), timeout=2.0)
+                # Perform concurrent seek_et("09:31") while run()'s step is already queued
+                feed.seek_et("09:31")
+                assert feed.cursor_ts == parse_utc_ts("2026-12-08T14:31:00Z")
+                # Release queued worker step, pause immediately, and stop
+                paused_ev.set()
+                allow_step.set()
+                await asyncio.sleep(0.1)
+                assert feed.cursor_ts is not None
+                assert feed.cursor_ts <= parse_utc_ts("2026-12-08T14:31:00Z"), (
+                    f"Stale run() step overwrote seek_et rewind: cursor_ts={feed.cursor_ts}"
+                )
+            finally:
+                allow_step.set()
+                stop_ev.set()
+                await asyncio.wait_for(task, timeout=2.0)

@@ -92,6 +92,13 @@ def _derive_relay_urls(
     return ws_url, http_base
 
 
+def _safe_seq(val: Any) -> int:
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _parse_ws_envelope(raw_msg: str | bytes) -> EventEnvelope | None:
     if isinstance(raw_msg, bytes):
         raw_msg = raw_msg.decode("utf-8", errors="replace")
@@ -112,11 +119,7 @@ def _parse_ws_envelope(raw_msg: str | bytes) -> EventEnvelope | None:
     except ValueError:
         ts_utc = datetime.now(timezone.utc)
 
-    seq_raw = msg.get("seq", 0)
-    try:
-        seq = max(0, int(seq_raw))
-    except (TypeError, ValueError):
-        seq = 0
+    seq = _safe_seq(msg.get("seq", 0))
 
     data = msg.get("data")
     if not isinstance(data, dict):
@@ -230,9 +233,11 @@ class RelayLiveFeed:
                 if mode == "bootstrap" and isinstance(payload, dict):
                     self.engine.hydrate_from_bootstrap(payload)
                 elif mode == "snapshots" and isinstance(payload, list):
-                    for item in payload:
-                        if not isinstance(item, dict):
-                            continue
+                    ordered_snapshots = sorted(
+                        (item for item in payload if isinstance(item, dict)),
+                        key=lambda item: _safe_seq(item.get("seq")),
+                    )
+                    for item in ordered_snapshots:
                         raw_ts = item.get("ts_utc")
                         try:
                             ts_utc = (
@@ -243,7 +248,7 @@ class RelayLiveFeed:
                         except ValueError:
                             ts_utc = datetime.now(timezone.utc)
                         env = EventEnvelope(
-                            seq=int(item.get("seq") or 0),
+                            seq=_safe_seq(item.get("seq")),
                             channel=str(item.get("channel") or ""),
                             ticker=str(item.get("ticker") or ""),
                             ts_utc=ts_utc,
@@ -354,6 +359,7 @@ class ParquetReplayFeed:
         self.last_event_ts: datetime | None = None
         self.cursor_ts: datetime | None = None
         self.events_processed: int = 0
+        self._seek_gen: int = 0
 
         self._warmup_bars: dict[str, list[OhlcBar]] = {}
         self._warmup_idx: dict[str, int] = {}
@@ -766,59 +772,105 @@ class ParquetReplayFeed:
             }
             yield (ts_utc, 3, "SPX", "flow", payload)
 
+    def _step_until_unlocked(
+        self, target_utc: datetime
+    ) -> tuple[int, list[SignalEvent]]:
+        if not self._loaded:
+            self.load()
+        con = self._require_con()
+
+        self._seed_pending_warmup(target_utc)
+        if self.cursor_ts is not None and target_utc <= self.cursor_ts:
+            return 0, []
+
+        count = 0
+        signals: list[SignalEvent] = []
+        lo_utc = self.cursor_ts
+        chunk_delta = timedelta(minutes=self._chunk_minutes)
+
+        # Anchor initial chunk start near first available REST/WS timestamp when starting fresh
+        if lo_utc is None:
+            starts: list[datetime] = []
+            if self.first_ws_ts is not None:
+                starts.append(self.first_ws_ts)
+            if self._rest_events:
+                starts.append(self._rest_events[0][0])
+            anchor = min(starts) if starts else target_utc
+            win_end = min(target_utc, anchor + chunk_delta)
+        else:
+            win_end = min(target_utc, lo_utc + chunk_delta)
+
+        while True:
+            merged = heapq.merge(
+                self._iter_chunk_rest(win_end),
+                self._iter_chunk_index(con, lo_utc, win_end),
+                self._iter_chunk_trades(con, lo_utc, win_end),
+                self._iter_chunk_flow(con, lo_utc, win_end),
+                key=lambda item: (item[0], item[1]),
+            )
+            batch = list(merged)
+            if batch:
+                count += len(batch)
+                sigs = self.engine.apply_replay_batch(batch)
+                if sigs:
+                    signals.extend(sigs)
+
+            lo_utc = win_end
+            self.cursor_ts = win_end
+            if win_end >= target_utc:
+                break
+            win_end = min(target_utc, win_end + chunk_delta)
+
+        self.events_processed += count
+        return count, signals
+
     def _step_until_collect_signals(
         self, target_ts_utc: datetime
     ) -> tuple[int, list[SignalEvent]]:
         with self._duck_lock:
+            target_utc = parse_utc_ts(target_ts_utc)
+            return self._step_until_unlocked(target_utc)
+
+    def _snapshot_run_state(self) -> tuple[int, datetime | None, datetime | None]:
+        with self._duck_lock:
+            return self._seek_gen, self.cursor_ts, self.last_event_ts
+
+    def _init_run_cursor(self, expected_seek_gen: int) -> bool:
+        with self._duck_lock:
             if not self._loaded:
                 self.load()
-            con = self._require_con()
-            target_utc = parse_utc_ts(target_ts_utc)
+            if expected_seek_gen != self._seek_gen or self.cursor_ts is not None:
+                return False
+            starts: list[datetime] = []
+            if self.first_ws_ts is not None:
+                starts.append(self.first_ws_ts - timedelta(microseconds=1))
+            if self._rest_events:
+                starts.append(self._rest_events[0][0] - timedelta(microseconds=1))
+            if not starts:
+                return False
+            self._step_until_unlocked(min(starts))
+            return True
 
-            self._seed_pending_warmup(target_utc)
-            if self.cursor_ts is not None and target_utc <= self.cursor_ts:
-                return 0, []
-
-            count = 0
-            signals: list[SignalEvent] = []
-            lo_utc = self.cursor_ts
-            chunk_delta = timedelta(minutes=self._chunk_minutes)
-
-            # Anchor initial chunk start near first available REST/WS timestamp when starting fresh
-            if lo_utc is None:
-                starts: list[datetime] = []
-                if self.first_ws_ts is not None:
-                    starts.append(self.first_ws_ts)
-                if self._rest_events:
-                    starts.append(self._rest_events[0][0])
-                anchor = min(starts) if starts else target_utc
-                win_end = min(target_utc, anchor + chunk_delta)
-            else:
-                win_end = min(target_utc, lo_utc + chunk_delta)
-
-            while True:
-                merged = heapq.merge(
-                    self._iter_chunk_rest(win_end),
-                    self._iter_chunk_index(con, lo_utc, win_end),
-                    self._iter_chunk_trades(con, lo_utc, win_end),
-                    self._iter_chunk_flow(con, lo_utc, win_end),
-                    key=lambda item: (item[0], item[1]),
-                )
-                batch = list(merged)
-                if batch:
-                    count += len(batch)
-                    sigs = self.engine.apply_replay_batch(batch)
-                    if sigs:
-                        signals.extend(sigs)
-
-                lo_utc = win_end
-                self.cursor_ts = win_end
-                if win_end >= target_utc:
-                    break
-                win_end = min(target_utc, win_end + chunk_delta)
-
-            self.events_processed += count
-            return count, signals
+    def _step_delta_collect_signals(
+        self, delta_sec: float, expected_seek_gen: int
+    ) -> tuple[int, list[SignalEvent], bool]:
+        with self._duck_lock:
+            if not self._loaded:
+                self.load()
+            if expected_seek_gen != self._seek_gen:
+                return 0, [], True
+            if (
+                self.last_event_ts is not None
+                and self.cursor_ts is not None
+                and self.cursor_ts >= self.last_event_ts
+            ):
+                return 0, [], False
+            base_ts = self.cursor_ts or self.first_ws_ts or datetime.now(timezone.utc)
+            next_ts = base_ts + timedelta(seconds=delta_sec)
+            if self.last_event_ts is not None and next_ts > self.last_event_ts:
+                next_ts = self.last_event_ts
+            count, sigs = self._step_until_unlocked(next_ts)
+            return count, sigs, False
 
     def step_until(self, target_ts_utc: datetime) -> int:
         """Advance replay deterministically up to `target_ts_utc` and return processed event count."""
@@ -835,9 +887,11 @@ class ParquetReplayFeed:
             dt_et = datetime.strptime(f"{self.session_date} {raw}", fmt).replace(tzinfo=ET_ZONE)
             target_utc = dt_et.astimezone(timezone.utc)
 
+            self._seek_gen += 1
             self.engine.reset()
             self._reset_cursors()
-            return self.step_until(target_utc)
+            count, _ = self._step_until_unlocked(target_utc)
+            return count
 
     async def run(
         self,
@@ -850,15 +904,10 @@ class ParquetReplayFeed:
         if not self._loaded:
             await asyncio.to_thread(self.load)
 
-        if self.cursor_ts is None:
-            starts: list[datetime] = []
-            if self.first_ws_ts is not None:
-                starts.append(self.first_ws_ts - timedelta(microseconds=1))
-            if self._rest_events:
-                starts.append(self._rest_events[0][0] - timedelta(microseconds=1))
-            if starts:
-                init_ts = min(starts)
-                await asyncio.to_thread(self._step_until_collect_signals, init_ts)
+        seek_gen, cursor_ts, _ = self._snapshot_run_state()
+        if cursor_ts is None:
+            did_init = await asyncio.to_thread(self._init_run_cursor, seek_gen)
+            if did_init:
                 await _invoke_callback(on_update, [])
 
         tick_sec = 0.25
@@ -870,7 +919,8 @@ class ParquetReplayFeed:
                     pass
                 continue
 
-            if self.last_event_ts is not None and self.cursor_ts is not None and self.cursor_ts >= self.last_event_ts:
+            seek_gen, cursor_ts, last_event_ts = self._snapshot_run_state()
+            if last_event_ts is not None and cursor_ts is not None and cursor_ts >= last_event_ts:
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=0.25)
                 except asyncio.TimeoutError:
@@ -878,15 +928,16 @@ class ParquetReplayFeed:
                 continue
 
             speed = _read_speed(speed_ref)
-            base_ts = self.cursor_ts or self.first_ws_ts or datetime.now(timezone.utc)
-            next_ts = base_ts + timedelta(seconds=tick_sec * speed)
-            if self.last_event_ts is not None and next_ts > self.last_event_ts:
-                next_ts = self.last_event_ts
-
             t0 = asyncio.get_running_loop().time()
-            count, sigs = await asyncio.to_thread(self._step_until_collect_signals, next_ts)
+            count, sigs, aborted = await asyncio.to_thread(
+                self._step_delta_collect_signals, tick_sec * speed, seek_gen
+            )
+            if aborted:
+                continue
             if count > 0 or sigs:
-                await _invoke_callback(on_update, sigs)
+                cur_gen, _, _ = self._snapshot_run_state()
+                if cur_gen == seek_gen:
+                    await _invoke_callback(on_update, sigs)
 
             elapsed = asyncio.get_running_loop().time() - t0
             sleep_for = max(0.01, tick_sec - elapsed)
