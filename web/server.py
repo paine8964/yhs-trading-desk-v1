@@ -115,7 +115,6 @@ class PlaybackRequest(BaseModel):
     speed: float | None = Field(default=None, ge=0.1, le=200.0)
     paused: bool | None = None
     seek_et: str | None = None
-    step_sec: float | None = Field(default=None, ge=0.25, le=3600.0)
 
 
 @dataclass(eq=False)
@@ -378,33 +377,18 @@ class WarRoomController:
     def playback_status(self) -> dict[str, Any]:
         cursor_utc: str | None = None
         last_event_utc: str | None = None
-        first_event_utc: str | None = None
-        first_event_epoch_ms: int | None = None
-        cursor_epoch_ms: int | None = None
-        last_event_epoch_ms: int | None = None
         events_processed = 0
         if self.mode == "replay" and self._replay_feed is not None:
-            start_ts = self._replay_feed.replay_start_ts
-            cur_ts = self._replay_feed.cursor_ts
-            end_ts = self._replay_feed.last_event_ts
-            first_event_utc = _iso_utc(start_ts)
-            cursor_utc = _iso_utc(cur_ts)
-            last_event_utc = _iso_utc(end_ts)
-            first_event_epoch_ms = int(start_ts.timestamp() * 1000) if start_ts is not None else None
-            cursor_epoch_ms = int(cur_ts.timestamp() * 1000) if cur_ts is not None else None
-            last_event_epoch_ms = int(end_ts.timestamp() * 1000) if end_ts is not None else None
+            cursor_utc = _iso_utc(self._replay_feed.cursor_ts)
+            last_event_utc = _iso_utc(self._replay_feed.last_event_ts)
             events_processed = self._replay_feed.events_processed
         return {
             "mode": self.mode,
             "session_date": self.session_date if self.mode == "replay" else None,
             "speed": self.speed_ref["speed"],
             "paused": self.paused,
-            "first_event_utc": first_event_utc,
-            "first_event_epoch_ms": first_event_epoch_ms,
             "cursor_utc": cursor_utc,
-            "cursor_epoch_ms": cursor_epoch_ms,
             "last_event_utc": last_event_utc,
-            "last_event_epoch_ms": last_event_epoch_ms,
             "events_processed": events_processed,
             "last_applied_seq": self.engine.last_applied_seq,
         }
@@ -449,10 +433,10 @@ class WarRoomController:
         assert self._lifecycle_lock is not None
         async with self._lifecycle_lock:
             target_mode = req.mode or self.mode
-            if target_mode == "live" and (seek_et_clean is not None or req.step_sec is not None):
+            if target_mode == "live" and seek_et_clean is not None:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="seek_et and step_sec are only supported in replay mode",
+                    detail="seek_et is only supported in replay mode",
                 )
 
             req_date = req.session_date.strip() if req.session_date else None
@@ -464,11 +448,7 @@ class WarRoomController:
             )
 
             next_speed = max(0.1, float(req.speed)) if req.speed is not None else self.speed_ref["speed"]
-            next_paused = (
-                True
-                if req.step_sec is not None
-                else (bool(req.paused) if req.paused is not None else self.paused)
-            )
+            next_paused = bool(req.paused) if req.paused is not None else self.paused
 
             if need_reinit:
                 if target_mode == "replay":
@@ -521,12 +501,6 @@ class WarRoomController:
                         await asyncio.to_thread(feed.load)
                         if seek_et_clean is not None:
                             await asyncio.to_thread(feed.seek_et, seek_et_clean)
-                        if req.step_sec is not None:
-                            _, step_sigs = await asyncio.to_thread(
-                                feed.step_forward, float(req.step_sec)
-                            )
-                            if step_sigs:
-                                await self._on_feed_update(step_sigs)
                     except ValueError as exc:
                         await asyncio.to_thread(feed.close)
                         raise HTTPException(
@@ -581,12 +555,6 @@ class WarRoomController:
                             self._paused_event.set()
                         else:
                             self._paused_event.clear()
-                    if req.step_sec is not None:
-                        _, step_sigs = await asyncio.to_thread(
-                            self._replay_feed.step_forward, float(req.step_sec)
-                        )
-                        if step_sigs:
-                            await self._on_feed_update(step_sigs)
                     if self._feed_task is None and not self.paused:
                         self._start_replay_task_unlocked(self._replay_feed)
                 elif target_mode == "live" and self._live_feed is not None:

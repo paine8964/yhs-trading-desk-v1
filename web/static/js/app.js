@@ -211,9 +211,6 @@ class WarRoomApp {
     this.wsReconnectTimer = null;
     this.wsReconnectDelayMs = 600;
     this.errorToastTimer = null;
-    this._scrubberDragging = false;
-    this._scrubberBounds = { startMs: null, endMs: null };
-    this._stepInFlight = false;
 
     this._cacheDom();
     this._initCharts();
@@ -257,15 +254,9 @@ class WarRoomApp {
       sessionRthBadge: document.getElementById("session-rth-badge"),
       replayControls: document.getElementById("replay-controls"),
       btnPlayPause: document.getElementById("btn-play-pause"),
-      btnStepForward: document.getElementById("btn-step-forward"),
       speedSelect: document.getElementById("speed-select"),
       seekEtInput: document.getElementById("seek-et-input"),
       btnSeekEt: document.getElementById("btn-seek-et"),
-      replayScrubberBar: document.getElementById("replay-scrubber-bar"),
-      replayScrubber: document.getElementById("replay-scrubber"),
-      scrubberCurEt: document.getElementById("scrubber-cur-et"),
-      scrubberEndEt: document.getElementById("scrubber-end-et"),
-      scrubberStatus: document.getElementById("scrubber-status"),
       etClockPill: document.getElementById("et-clock-pill"),
       wsStatusPill: document.getElementById("ws-status-pill"),
       tfPills: document.getElementById("tf-pills"),
@@ -645,41 +636,10 @@ class WarRoomApp {
       this._postPlayback({ paused: !curPaused });
     });
 
-    // Speed-scaled single-step forward (⏭ +Ns)
-    const triggerStepForward = async () => {
-      if (this._stepInFlight) return;
-      const mode = this.latestState?.playback?.mode || "replay";
-      if (mode !== "replay") return;
-      const speed = Number(this.el.speedSelect.value) || Number(this.latestState?.playback?.speed) || 10;
-      const stepSec = Math.max(0.25, Math.min(3600, speed));
-      this._stepInFlight = true;
-      if (this.el.btnStepForward) this.el.btnStepForward.disabled = true;
-      try {
-        await this._postPlayback({ mode: "replay", step_sec: stepSec });
-      } finally {
-        this._stepInFlight = false;
-        if (this.el.btnStepForward) this.el.btnStepForward.disabled = false;
-      }
-    };
-    if (this.el.btnStepForward) {
-      this.el.btnStepForward.addEventListener("click", triggerStepForward);
-    }
-
-    // Keyboard shortcut: Right Arrow steps forward in replay mode when no input is focused
-    window.addEventListener("keydown", (ev) => {
-      if (ev.key !== "ArrowRight" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
-      const tag = (document.activeElement?.tagName || "").toUpperCase();
-      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-      if ((this.latestState?.playback?.mode || "replay") !== "replay") return;
-      ev.preventDefault();
-      triggerStepForward();
-    });
-
     // Replay Speed
     this.el.speedSelect.addEventListener("change", () => {
       const speed = Number(this.el.speedSelect.value);
       if (Number.isFinite(speed) && speed > 0) {
-        this._updateStepButtonLabel(speed);
         this._postPlayback({ speed });
       }
     });
@@ -690,12 +650,7 @@ class WarRoomApp {
       if (!raw) return;
       this.pendingFit = true;
       this.eventLog.resetTracking();
-      if (this.el.scrubberStatus) this.el.scrubberStatus.classList.remove("hidden");
-      try {
-        await this._postPlayback({ mode: "replay", seek_et: raw });
-      } finally {
-        if (this.el.scrubberStatus) this.el.scrubberStatus.classList.add("hidden");
-      }
+      await this._postPlayback({ mode: "replay", seek_et: raw });
     };
     this.el.btnSeekEt.addEventListener("click", triggerSeek);
     this.el.seekEtInput.addEventListener("keydown", (ev) => {
@@ -704,49 +659,6 @@ class WarRoomApp {
         triggerSeek();
       }
     });
-
-    // Draggable Replay Scrubber (live preview on input, seek on release/change)
-    if (this.el.replayScrubber) {
-      const sliderToEpochMs = () => {
-        const { startMs, endMs } = this._scrubberBounds;
-        if (startMs === null || endMs === null || endMs <= startMs) return null;
-        const frac = Math.max(0, Math.min(1, Number(this.el.replayScrubber.value) / 1000));
-        return Math.round(startMs + frac * (endMs - startMs));
-      };
-      const startDrag = () => {
-        this._scrubberDragging = true;
-      };
-      this.el.replayScrubber.addEventListener("pointerdown", startDrag);
-      this.el.replayScrubber.addEventListener("mousedown", startDrag);
-      this.el.replayScrubber.addEventListener("touchstart", startDrag, { passive: true });
-      this.el.replayScrubber.addEventListener("input", () => {
-        this._scrubberDragging = true;
-        const targetMs = sliderToEpochMs();
-        if (targetMs === null) return;
-        const etText = formatEtClockFromIso(targetMs);
-        if (this.el.scrubberCurEt) this.el.scrubberCurEt.textContent = etText;
-        const hhmmss = etText.replace(/\s*ET$/, "").trim();
-        if (hhmmss && !hhmmss.includes("-")) {
-          this.el.seekEtInput.value = hhmmss;
-        }
-      });
-      this.el.replayScrubber.addEventListener("change", async () => {
-        this._scrubberDragging = false;
-        const targetMs = sliderToEpochMs();
-        if (targetMs === null) return;
-        const hhmmss = formatEtClockFromIso(targetMs).replace(/\s*ET$/, "").trim();
-        if (!hhmmss || hhmmss.includes("-")) return;
-        this.el.seekEtInput.value = hhmmss;
-        this.pendingFit = true;
-        this.eventLog.resetTracking();
-        if (this.el.scrubberStatus) this.el.scrubberStatus.classList.remove("hidden");
-        try {
-          await this._postPlayback({ mode: "replay", seek_et: hhmmss });
-        } finally {
-          if (this.el.scrubberStatus) this.el.scrubberStatus.classList.add("hidden");
-        }
-      });
-    }
   }
 
   _selectTicker(nextTicker) {
@@ -1060,13 +972,6 @@ class WarRoomApp {
     this._updateCountdownDisplay();
   }
 
-  _updateStepButtonLabel(speed) {
-    if (!this.el.btnStepForward) return;
-    const s = toFinitePos(speed) ?? 10;
-    const label = s >= 60 && s % 60 === 0 ? `${s / 60}m` : `${Math.round(s)}s`;
-    this.el.btnStepForward.textContent = `⏭ +${label}`;
-  }
-
   _updateTopBar(state) {
     const spot = toFinitePos(state.spot);
     this.el.topSpotPrice.textContent = spot !== null ? fmtPx(spot, state.ticker) : "--";
@@ -1104,9 +1009,6 @@ class WarRoomApp {
     const isReplay = mode === "replay";
     this.el.sessionWrap.classList.toggle("hidden", !isReplay);
     this.el.replayControls.classList.toggle("hidden", !isReplay);
-    if (this.el.replayScrubberBar) {
-      this.el.replayScrubberBar.classList.toggle("hidden", !isReplay);
-    }
 
     if (isReplay) {
       if (pb.session_date && this.el.sessionSelect.value !== pb.session_date) {
@@ -1122,24 +1024,6 @@ class WarRoomApp {
         const spdStr = String(Math.round(Number(pb.speed)));
         if (Array.from(this.el.speedSelect.options).some((o) => o.value === spdStr)) {
           this.el.speedSelect.value = spdStr;
-        }
-        this._updateStepButtonLabel(pb.speed);
-      }
-
-      const startMs = toFinitePos(pb.first_event_epoch_ms);
-      const endMs = toFinitePos(pb.last_event_epoch_ms);
-      const curMs = toFinitePos(pb.cursor_epoch_ms) ?? toFinitePos(state.clock_epoch_ms);
-      this._scrubberBounds = { startMs, endMs };
-      if (this.el.scrubberEndEt) {
-        this.el.scrubberEndEt.textContent = endMs !== null ? formatEtClockFromIso(endMs) : "--:--:-- ET";
-      }
-      if (!this._scrubberDragging) {
-        if (this.el.scrubberCurEt) {
-          this.el.scrubberCurEt.textContent = curMs !== null ? formatEtClockFromIso(curMs) : "--:--:-- ET";
-        }
-        if (this.el.replayScrubber && startMs !== null && endMs !== null && endMs > startMs && curMs !== null) {
-          const frac = Math.max(0, Math.min(1, (curMs - startMs) / (endMs - startMs)));
-          this.el.replayScrubber.value = String(Math.round(frac * 1000));
         }
       }
     }

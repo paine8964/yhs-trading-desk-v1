@@ -69,7 +69,6 @@
 
       <div class="replay-controls" id="replay-controls">
         <button id="btn-play-pause" type="button" class="ctrl-btn" title="播放 / 暂停">⏸ 暂停</button>
-        <button id="btn-step-forward" type="button" class="ctrl-btn" title="按当前倍速逐帧前进（快捷键 →）">⏭ +10s</button>
         <select id="speed-select" class="compact-select" title="回放倍速">
           <option value="1">1x</option>
           <option value="5">5x</option>
@@ -77,7 +76,7 @@
           <option value="30">30x</option>
           <option value="60">60x</option>
         </select>
-        <input id="seek-et-input" class="seek-input num" type="text" maxlength="8" placeholder="HH:MM ET" value="09:30" title="输入美东时间 HH:MM 或 HH:MM:SS" />
+        <input id="seek-et-input" class="seek-input num" type="text" maxlength="8" placeholder="HH:MM ET" value="10:30" title="输入美东时间 HH:MM 或 HH:MM:SS" />
         <button id="btn-seek-et" type="button" class="ctrl-btn accent">跳转</button>
       </div>
     </div>
@@ -88,15 +87,6 @@
       <a href="/dev-map" target="_blank" rel="noopener" class="nav-link" title="打开项目研发地图">Dev Map ↗</a>
     </div>
   </header>
-
-  <!-- Replay Timeline Scrubber (hidden in Live mode) -->
-  <section class="replay-scrubber-bar" id="replay-scrubber-bar">
-    <span class="scrubber-label">回放进度</span>
-    <span id="scrubber-cur-et" class="scrubber-time num">--:--:-- ET</span>
-    <input id="replay-scrubber" class="replay-scrubber" type="range" min="0" max="1000" step="1" value="0" title="拖动进度条跳转到任意美东时刻（松手生效）" />
-    <span id="scrubber-end-et" class="scrubber-time num">--:--:-- ET</span>
-    <span id="scrubber-status" class="scrubber-status hidden">跳转中...</span>
-  </section>
 
   <!-- Row 2: Timeframes, Rolling Windows, Right Bar Mode, and Modular LayerRegistry -->
   <section class="toolbar">
