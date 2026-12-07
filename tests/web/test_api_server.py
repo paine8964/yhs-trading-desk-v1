@@ -655,6 +655,86 @@ def test_war_room_seek_resets_event_log_and_non_spx_ui_guards(tmp_path: Path) ->
         assert "this.coneFillPrimitive = new EmConeFillPrimitive()" in bands_js
         assert "rgba(88, 130, 195, 0.055)" in bands_js
 
+        # Replay scrubber & speed-scaled step-forward controls exist in HTML & JS
+        html = client.get("/").text
+        assert 'id="replay-scrubber"' in html
+        assert 'id="btn-step-forward"' in html
+        assert "step_sec" in app_js
+
+
+def test_replay_premarket_auto_skip_and_step_forward_api(tmp_path: Path) -> None:
+    """Archives starting pre-market skip to 09:30 ET; step_sec pauses & advances deterministically."""
+    archive = tmp_path / "archive"
+    session_date = "2026-12-09"
+    # Pre-market SPY trade at 09:05 ET (14:05Z) + RTH SPX ticks from 09:30:05 ET (14:30:05Z)
+    idx_dir = archive / "ws_index_price" / f"session_date={session_date}"
+    idx_dir.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            COPY (
+                SELECT * FROM (VALUES
+                    ('SPX', TIMESTAMP '2026-12-09 14:30:05', 7250.0, TIMESTAMP '2026-12-09 14:30:05', DATE '{session_date}'),
+                    ('SPX', TIMESTAMP '2026-12-09 14:30:15', 7251.5, TIMESTAMP '2026-12-09 14:30:15', DATE '{session_date}'),
+                    ('SPX', TIMESTAMP '2026-12-09 14:30:45', 7253.0, TIMESTAMP '2026-12-09 14:30:45', DATE '{session_date}')
+                ) AS t(ticker, as_of, index_points, _received_at, session_date)
+            ) TO '{(idx_dir / 'part-0.parquet').as_posix()}' (FORMAT PARQUET)
+            """
+        )
+        tr_dir = archive / "ws_stock_trades" / f"session_date={session_date}"
+        tr_dir.mkdir(parents=True, exist_ok=True)
+        con.execute(
+            f"""
+            COPY (
+                SELECT * FROM (VALUES
+                    ('SPY', TIMESTAMP '2026-12-09 14:05:00', 724.0, 100, 0, TIMESTAMP '2026-12-09 14:05:00', DATE '{session_date}'),
+                    ('SPY', TIMESTAMP '2026-12-09 14:30:06', 725.0, 200, 0, TIMESTAMP '2026-12-09 14:30:06', DATE '{session_date}')
+                ) AS t(ticker, reported_at, price_usd, size, condition, _received_at, session_date)
+            ) TO '{(tr_dir / 'part-0.parquet').as_posix()}' (FORMAT PARQUET)
+            """
+        )
+    finally:
+        con.close()
+
+    app = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        initial_date=session_date,
+        initial_speed=10.0,
+        auto_start=False,
+    )
+    with TestClient(app) as client:
+        # Step forward 10s from fresh pre-market archive -> auto-skips to 09:30:00 ET, then advances +10s to 09:30:10 ET
+        r1 = client.post(
+            "/api/playback",
+            json={"mode": "replay", "session_date": session_date, "step_sec": 10.0},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["paused"] is True
+        assert d1["first_event_utc"] == "2026-12-09T14:30:00Z"
+        assert d1["cursor_utc"] == "2026-12-09T14:30:10Z"
+        assert d1["first_event_epoch_ms"] is not None
+        assert d1["cursor_epoch_ms"] > d1["first_event_epoch_ms"]
+        assert d1["last_event_epoch_ms"] >= d1["cursor_epoch_ms"]
+
+        st1 = client.get("/api/state?ticker=SPX&tf_min=1").json()
+        assert st1["spot"] == pytest.approx(7250.0)
+        assert len(st1["candles"]) == 1
+
+        # Step another +10s -> 09:30:20 ET picks up 7251.5
+        r2 = client.post("/api/playback", json={"step_sec": 10.0})
+        assert r2.status_code == 200
+        assert r2.json()["cursor_utc"] == "2026-12-09T14:30:20Z"
+        st2 = client.get("/api/state?ticker=SPX&tf_min=1").json()
+        assert st2["spot"] == pytest.approx(7251.5)
+
+        # Reject step_sec in live mode
+        r_bad = client.post("/api/playback", json={"mode": "live", "step_sec": 5.0})
+        assert r_bad.status_code == 422
+
+
 
 
 

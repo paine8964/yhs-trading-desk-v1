@@ -878,21 +878,70 @@ class ParquetReplayFeed:
         with self._duck_lock:
             return self._seek_gen, self.cursor_ts, self.last_event_ts
 
+    def _default_start_ts_unlocked(self) -> datetime | None:
+        starts: list[datetime] = []
+        if self.first_ws_ts is not None:
+            starts.append(self.first_ws_ts - timedelta(microseconds=1))
+        if self._rest_events:
+            starts.append(self._rest_events[0][0] - timedelta(microseconds=1))
+        if not starts:
+            return None
+        earliest = min(starts)
+        try:
+            rth_open_utc = (
+                datetime.strptime(f"{self.session_date} 09:30:00", "%Y-%m-%d %H:%M:%S")
+                .replace(tzinfo=ET_ZONE)
+                .astimezone(timezone.utc)
+            )
+        except ValueError:
+            return earliest
+        if earliest < rth_open_utc - timedelta(seconds=1) and (
+            self.last_event_ts is None or self.last_event_ts >= rth_open_utc
+        ):
+            return rth_open_utc
+        return earliest
+
+    @property
+    def replay_start_ts(self) -> datetime | None:
+        """Effective replay start timestamp (09:30:00 ET if archive starts pre-market)."""
+        with self._duck_lock:
+            return self._default_start_ts_unlocked()
+
     def _init_run_cursor(self, expected_seek_gen: int) -> bool:
         with self._duck_lock:
             if not self._loaded:
                 self.load()
             if expected_seek_gen != self._seek_gen or self.cursor_ts is not None:
                 return False
-            starts: list[datetime] = []
-            if self.first_ws_ts is not None:
-                starts.append(self.first_ws_ts - timedelta(microseconds=1))
-            if self._rest_events:
-                starts.append(self._rest_events[0][0] - timedelta(microseconds=1))
-            if not starts:
+            start_ts = self._default_start_ts_unlocked()
+            if start_ts is None:
                 return False
-            self._step_until_unlocked(min(starts))
+            self._step_until_unlocked(start_ts)
             return True
+
+    def step_forward(self, delta_sec: float) -> tuple[int, list[SignalEvent]]:
+        """Advance replay deterministically forward by `delta_sec` seconds."""
+        if delta_sec <= 0.0:
+            raise ValueError(f"delta_sec must be > 0, got {delta_sec!r}")
+        with self._duck_lock:
+            if not self._loaded:
+                self.load()
+            self._seek_gen += 1
+            if self.cursor_ts is None:
+                start_ts = self._default_start_ts_unlocked()
+                if start_ts is not None:
+                    self._step_until_unlocked(start_ts)
+            if (
+                self.last_event_ts is not None
+                and self.cursor_ts is not None
+                and self.cursor_ts >= self.last_event_ts
+            ):
+                return 0, []
+            base_ts = self.cursor_ts or self.first_ws_ts or datetime.now(timezone.utc)
+            next_ts = base_ts + timedelta(seconds=delta_sec)
+            if self.last_event_ts is not None and next_ts > self.last_event_ts:
+                next_ts = self.last_event_ts
+            return self._step_until_unlocked(next_ts)
 
     def _step_delta_collect_signals(
         self, delta_sec: float, expected_seek_gen: int

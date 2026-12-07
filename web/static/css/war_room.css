@@ -273,6 +273,54 @@ body {
   border-radius: 4px;
   padding: 3px 6px;
   font-size: 11px;
+}
+
+/* Replay Timeline Scrubber Bar */
+.replay-scrubber-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 14px;
+  background: #0d121c;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.replay-scrubber-bar.hidden {
+  display: none;
+}
+.scrubber-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.scrubber-time {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  min-width: 78px;
+  white-space: nowrap;
+}
+.scrubber-time:first-of-type {
+  color: var(--cyan);
+}
+.replay-scrubber {
+  flex: 1;
+  height: 5px;
+  accent-color: var(--cyan);
+  cursor: pointer;
+  background: var(--bg-elevated);
+  border-radius: 3px;
+}
+.scrubber-status {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--gold);
+  white-space: nowrap;
+}
+.scrubber-status.hidden {
+  display: none;
+}
   font-family: var(--font-mono);
   cursor: pointer;
   outline: none;
