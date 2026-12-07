@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ import pytest
 from websockets.datastructures import Headers
 from websockets.http11 import Request
 
-from collector.bootstrap_cache import RelayBootstrapCache
+from collector.bootstrap_cache import RelayBootstrapCache, _parse_ts_utc, _to_float
 from collector.config import load_config, today_et_str
 from collector.relay import ThinRelayHub, _ClientSub
 
@@ -414,3 +415,99 @@ def test_spike_option_quotes_symbol_builder() -> None:
     assert syms[3] == "SPXW261207P07305000"
     assert syms[4] == "SPXW261207C07295000"
     assert syms[5] == "SPXW261207P07295000"
+
+
+def test_relay_publish_isolates_bootstrap_ingest_exception(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "YHS_WS_API_KEY=sk_live_w\nYHS_REST_API_KEY=sk_live_r\n", encoding="utf-8"
+    )
+    hub = ThinRelayHub(load_config(env_file))
+    hub._clients[1] = _ClientSub(
+        queue=asyncio.Queue(maxsize=10),
+        channels=frozenset(),
+        tickers=frozenset({"SPX"}),
+    )
+    assert hub._bootstrap is not None
+    with patch.object(hub._bootstrap, "ingest", side_effect=RuntimeError("boom")):
+        hub.publish("index_price", {"index_points": 7300.0}, ticker="SPX")
+
+    msg = json.loads(hub._clients[1].queue.get_nowait())
+    assert msg["seq"] == 1
+    assert msg["data"]["index_points"] == 7300.0
+
+
+def test_bootstrap_cache_rejects_nan_and_inf_values() -> None:
+    assert _to_float(float("nan"), 0.0) == 0.0
+    assert _to_float(float("inf"), -1.0) == -1.0
+    assert _to_float(float("-inf"), -1.0) == -1.0
+
+    cache = RelayBootstrapCache()
+    cache.ingest(
+        "stock_trades",
+        "SPY",
+        {"ticker": "SPY", "price_usd": 600.0, "size": 100, "reported_at": "2026-12-07T15:00:00Z"},
+        "2026-12-07T15:00:00Z",
+        seq=1,
+    )
+    # Inject NaN / Inf payloads; accumulators must remain finite and unpoisoned
+    cache.ingest(
+        "stock_trades",
+        "SPY",
+        {"ticker": "SPY", "price_usd": float("nan"), "size": float("inf"), "reported_at": "2026-12-07T15:00:01Z"},
+        "2026-12-07T15:00:01Z",
+        seq=2,
+    )
+    cache.ingest(
+        "index_price",
+        "SPX",
+        {"ticker": "SPX", "index_points": float("nan"), "as_of": "2026-12-07T15:00:02Z"},
+        "2026-12-07T15:00:02Z",
+        seq=3,
+    )
+    cache.ingest(
+        "flow",
+        "SPX",
+        {
+            "aggregate_id": "agg-nan",
+            "kind": "order",
+            "min_dte": 0,
+            "right": "C",
+            "side": "at_ask",
+            "min_strike_usd": 7300.0,
+            "max_strike_usd": 7300.0,
+            "contracts": 10,
+            "premium_usd": float("nan"),
+            "underlying_price_usd": float("inf"),
+            "occurred_at": "2026-12-07T15:00:03Z",
+        },
+        "2026-12-07T15:00:03Z",
+        seq=4,
+    )
+    boot = cache.export_bootstrap("SPX")
+    assert boot["vwap_state"]["spy_vwap"] == pytest.approx(600.0)
+    assert math.isfinite(boot["flow_ladder_0dte"]["7300.0"]["call_prem_usd"])
+    assert boot["flow_ladder_0dte"]["7300.0"]["call_prem_usd"] == 0.0
+    assert boot["bars_1m"] == []
+
+
+def test_bootstrap_cache_handles_overflow_and_microsecond_timestamps() -> None:
+    assert _parse_ts_utc(1e30) is None
+    assert _parse_ts_utc(-1e20) is None
+    assert _parse_ts_utc(float("nan")) is None
+    assert _parse_ts_utc(float("inf")) is None
+
+    # Microsecond epoch (2025-12-07T15:00:00Z = 1765119600s)
+    dt_us = _parse_ts_utc(1_765_119_600_000_000)
+    assert dt_us is not None
+    assert int(dt_us.timestamp()) == 1_765_119_600
+
+    cache = RelayBootstrapCache()
+    cache.ingest(
+        "index_price",
+        "SPX",
+        {"ticker": "SPX", "index_points": 7300.0, "as_of": 1e30},
+        "bad-ts",
+        seq=1,
+    )
+    assert cache.export_bootstrap("SPX")["last_seq"] == 1

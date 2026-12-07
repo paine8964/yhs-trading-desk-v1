@@ -7,6 +7,7 @@ array sorts) inside ingest() so ThinRelayHub.publish() stays sub-millisecond.
 
 from __future__ import annotations
 
+import math
 import statistics
 from collections import OrderedDict, deque
 from datetime import datetime, timezone
@@ -30,29 +31,43 @@ def _utc_now_iso() -> str:
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     try:
-        return float(val)
-    except (TypeError, ValueError):
+        parsed = float(val)
+    except (TypeError, ValueError, OverflowError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
 
 
 def _to_int(val: Any, default: int = 0) -> int:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _parse_ts_utc(raw: Any) -> datetime | None:
     if isinstance(raw, datetime):
         return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
-    if isinstance(raw, (int, float)):
-        sec = raw / 1000.0 if raw > 1e12 else float(raw)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        sec = float(raw)
+        if not math.isfinite(sec):
+            return None
+        if abs(sec) > 1e17:
+            sec /= 1_000_000_000.0
+        elif abs(sec) > 1e14:
+            sec /= 1_000_000.0
+        elif abs(sec) > 1e11:
+            sec /= 1_000.0
+        try:
+            return datetime.fromtimestamp(sec, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if not isinstance(raw, str) or not raw.strip():
         return None
     s = raw.strip()

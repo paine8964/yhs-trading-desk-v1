@@ -144,7 +144,14 @@ class ThinRelayHub:
             self._latest_snapshots[(channel, norm_ticker)] = envelope
 
         if self._bootstrap is not None:
-            self._bootstrap.ingest(channel, norm_ticker, data, ts_utc, seq)
+            try:
+                self._bootstrap.ingest(channel, norm_ticker, data, ts_utc, seq)
+            except Exception:
+                logger.exception(
+                    "Relay bootstrap ingest failed for channel=%s ticker=%s",
+                    channel,
+                    norm_ticker,
+                )
 
         if not self._clients:
             return
