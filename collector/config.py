@@ -19,7 +19,7 @@ RTH_END = time(16, 0)
 EOD_ARCHIVE_TIME = time(16, 20)
 
 DEFAULT_INDEX_TICKERS = ("SPX", "VIX")
-DEFAULT_STOCK_TICKERS = ("TSLA", "MU", "BE", "SPY", "QQQ")
+DEFAULT_STOCK_TICKERS = ("TSLA", "MU", "BE", "SPY", "QQQ", "DIA", "IWM")
 DEFAULT_POLL_EQUITY_TICKERS = ("TSLA", "MU", "BE")
 
 
@@ -85,8 +85,12 @@ class CollectorConfig:
     relay_enabled: bool = True
     relay_host: str = "0.0.0.0"
     relay_port: int = 8765
-    relay_queue_size: int = 500
+    relay_queue_size: int = 4000
+    relay_bootstrap_enabled: bool = True
     relay_token: str = ""
+    spx_chain_poll_interval_sec: int = 60
+    spx_chain_source: str = "chain_snapshot"
+    spx_chain_page_limit: int = 200
     duckdb_memory_limit: str = "1500MB"
     duckdb_threads: int = 1
     duckdb_max_temp_size: str = "8GB"
@@ -205,6 +209,10 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
     if parquet_layout not in ("hive", "flat"):
         parquet_layout = "hive"
 
+    spx_chain_source = os.getenv("SPX_CHAIN_SOURCE", "chain_snapshot").strip().lower()
+    if spx_chain_source not in ("chain_snapshot", "chain_greeks"):
+        spx_chain_source = "chain_snapshot"
+
     return CollectorConfig(
         ws_api_key=ws_key,
         rest_api_key=rest_key,
@@ -213,6 +221,13 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         poll_equity_tickers=poll_equity_tickers,
         flow_filter_tickers=flow_filter_tickers,
         spx_poll_interval_sec=_parse_int(os.getenv("SPX_POLL_INTERVAL_SEC"), 300, 60),
+        spx_chain_poll_interval_sec=_parse_int(
+            os.getenv("SPX_CHAIN_POLL_INTERVAL_SEC"), 60, 10
+        ),
+        spx_chain_source=spx_chain_source,
+        spx_chain_page_limit=_parse_int(
+            os.getenv("SPX_CHAIN_PAGE_LIMIT"), 200, 1
+        ),
         equity_poll_interval_sec=_parse_int(
             os.getenv("EQUITY_POLL_INTERVAL_SEC"), 900, 60
         ),
@@ -222,7 +237,10 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         relay_enabled=_parse_bool(os.getenv("RELAY_ENABLED"), True),
         relay_host=os.getenv("RELAY_HOST", "0.0.0.0").strip() or "0.0.0.0",
         relay_port=_parse_int(os.getenv("RELAY_PORT"), 8765, 1),
-        relay_queue_size=_parse_int(os.getenv("RELAY_QUEUE_SIZE"), 500, 10),
+        relay_queue_size=_parse_int(os.getenv("RELAY_QUEUE_SIZE"), 4000, 10),
+        relay_bootstrap_enabled=_parse_bool(
+            os.getenv("RELAY_BOOTSTRAP_ENABLED"), True
+        ),
         relay_token=os.getenv("RELAY_TOKEN", "").strip(),
         duckdb_memory_limit=os.getenv("DUCKDB_MEMORY_LIMIT", "1500MB").strip()
         or "1500MB",

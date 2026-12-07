@@ -44,21 +44,58 @@ class IntradayPoller:
         self._greeks_writer = JsonlAppender(
             config.data_dir, "rest_chain_greeks", flush_every=1
         )
+        self._snapshot_writer = JsonlAppender(
+            config.data_dir, "rest_chain_snapshot", flush_every=1
+        )
+        self._darkpool_writer = JsonlAppender(
+            config.data_dir, "rest_darkpool_levels", flush_every=1
+        )
         # Cache nearest expirations per (session_date, ticker) to avoid redundant calls
         self._expiry_cache: dict[tuple[str, str], list[str]] = {}
 
     def close(self) -> None:
-        for writer in (self._gex_writer, self._heatmap_writer, self._greeks_writer):
+        for writer in (
+            self._gex_writer,
+            self._heatmap_writer,
+            self._greeks_writer,
+            self._snapshot_writer,
+            self._darkpool_writer,
+        ):
             try:
                 writer.close()
             except Exception:
                 logger.exception("Error closing poller writer")
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        """Run SPX (5m) and equity (15m) polling loops during RTH until stop_event."""
+        """Run SPX GEX/DarkPool (5m), SPX chain (60s), and equity (15m) loops during RTH."""
         tasks = [
-            asyncio.create_task(self._run_spx_loop(stop_event), name="poll-spx"),
-            asyncio.create_task(self._run_equity_loop(stop_event), name="poll-equity"),
+            asyncio.create_task(
+                self._run_rth_loop(
+                    stop_event,
+                    self._config.spx_poll_interval_sec,
+                    self.poll_spx_gex_once,
+                    "SPX GEX/darkpool",
+                ),
+                name="poll-spx-gex",
+            ),
+            asyncio.create_task(
+                self._run_rth_loop(
+                    stop_event,
+                    self._config.spx_chain_poll_interval_sec,
+                    self.poll_spx_chain_once,
+                    "SPX chain",
+                ),
+                name="poll-spx-chain",
+            ),
+            asyncio.create_task(
+                self._run_rth_loop(
+                    stop_event,
+                    self._config.equity_poll_interval_sec,
+                    self.poll_equities_once,
+                    "equity",
+                ),
+                name="poll-equity",
+            ),
         ]
         try:
             await asyncio.gather(*tasks)
@@ -72,42 +109,29 @@ class IntradayPoller:
         except asyncio.TimeoutError:
             return False
 
-    async def _run_spx_loop(self, stop_event: asyncio.Event) -> None:
+    async def _run_rth_loop(
+        self,
+        stop_event: asyncio.Event,
+        interval_sec: int,
+        poll_fn: Any,
+        label: str,
+    ) -> None:
         while not stop_event.is_set():
             if is_rth_et():
                 try:
-                    await self.poll_spx_once()
+                    await poll_fn()
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    logger.exception("Unhandled error in SPX poll cycle")
-                if await self._sleep_or_stop(
-                    self._config.spx_poll_interval_sec, stop_event
-                ):
+                    logger.exception("Unhandled error in %s poll cycle", label)
+                if await self._sleep_or_stop(interval_sec, stop_event):
                     break
             else:
                 if await self._sleep_or_stop(30.0, stop_event):
                     break
 
-    async def _run_equity_loop(self, stop_event: asyncio.Event) -> None:
-        while not stop_event.is_set():
-            if is_rth_et():
-                try:
-                    await self.poll_equities_once()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("Unhandled error in equity poll cycle")
-                if await self._sleep_or_stop(
-                    self._config.equity_poll_interval_sec, stop_event
-                ):
-                    break
-            else:
-                if await self._sleep_or_stop(30.0, stop_event):
-                    break
-
-    async def poll_spx_once(self) -> None:
-        """Poll SPX 0DTE dealer-gex, dealer-heatmap, and BS order=2 chain greeks."""
+    async def poll_spx_gex_once(self) -> None:
+        """Poll SPX 0DTE dealer-gex, dealer-heatmap, and SPY darkpool volume-price levels."""
         if "SPX" not in self._config.index_tickers:
             return
 
@@ -116,17 +140,52 @@ class IntradayPoller:
 
         await self._poll_dealer_gex("SPX", session_date, polled_at)
         await self._poll_dealer_heatmap("SPX", session_date, polled_at)
-        await self._poll_chain_greeks(
-            "SPX", session_date, model="bs", order=2, session_date=session_date, polled_at=polled_at
-        )
+        await self._poll_darkpool_levels("SPY", session_date, polled_at)
         logger.info(
-            "SPX poll complete (quota_remaining=%s, rl_remaining=%s)",
+            "SPX GEX/darkpool poll complete (quota_remaining=%s, rl_remaining=%s)",
             self._rest.last_quota_remaining,
             self._rest.last_ratelimit_remaining,
         )
 
+    async def poll_spx_chain_once(self) -> None:
+        """Poll SPX 0DTE option chain via ATM-first chain_snapshot Page 1 or legacy chain_greeks."""
+        if "SPX" not in self._config.index_tickers:
+            return
+
+        session_date = today_et_str()
+        polled_at = _utc_now_iso()
+
+        if self._config.spx_chain_source == "chain_snapshot":
+            await self._poll_chain_snapshot(
+                "SPX",
+                session_date,
+                limit=self._config.spx_chain_page_limit,
+                session_date=session_date,
+                polled_at=polled_at,
+            )
+        else:
+            await self._poll_chain_greeks(
+                "SPX",
+                session_date,
+                model="bs",
+                order=2,
+                session_date=session_date,
+                polled_at=polled_at,
+            )
+        logger.info(
+            "SPX chain poll complete (source=%s, quota_remaining=%s, rl_remaining=%s)",
+            self._config.spx_chain_source,
+            self._rest.last_quota_remaining,
+            self._rest.last_ratelimit_remaining,
+        )
+
+    async def poll_spx_once(self) -> None:
+        """Convenience wrapper polling both SPX GEX/darkpool and SPX chain."""
+        await self.poll_spx_gex_once()
+        await self.poll_spx_chain_once()
+
     async def poll_equities_once(self) -> None:
-        """Poll custom equity tickers: dealer-gex, heatmap, and nearest-2-expiry binomial greeks."""
+        """Poll custom equity tickers: dealer-gex, heatmap, darkpool levels, and nearest-2-expiry binomial greeks."""
         session_date = today_et_str()
         polled_at = _utc_now_iso()
 
@@ -135,6 +194,7 @@ class IntradayPoller:
             heatmap_expirations = await self._poll_dealer_heatmap(
                 ticker, session_date, polled_at
             )
+            await self._poll_darkpool_levels(ticker, session_date, polled_at)
             expirations = await self._resolve_nearest_expirations(
                 ticker, session_date, heatmap_expirations, count=2
             )
@@ -280,3 +340,62 @@ class IntradayPoller:
         self._greeks_writer.append(record, session_date=session_date)
         if self._relay is not None:
             self._relay.publish("chain_greeks", record, ticker=ticker)
+
+    async def _poll_chain_snapshot(
+        self,
+        ticker: str,
+        expiration: str,
+        *,
+        limit: int,
+        session_date: str,
+        polled_at: str,
+    ) -> None:
+        try:
+            snap = await self._rest.get_chain_snapshot(
+                ticker, expiration, limit=limit, max_pages=1
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                logger.debug(
+                    "No chain-snapshot for %s exp=%s (404)", ticker, expiration
+                )
+                return
+            logger.warning(
+                "chain-snapshot failed for %s exp=%s: %s", ticker, expiration, exc
+            )
+            return
+
+        record = {
+            "_polled_at": polled_at,
+            "ticker": ticker,
+            "expiration": expiration,
+            "source": "chain_snapshot",
+            "data": snap,
+        }
+        self._snapshot_writer.append(record, session_date=session_date)
+        if self._relay is not None:
+            self._relay.publish("chain_snapshot", record, ticker=ticker)
+
+    async def _poll_darkpool_levels(
+        self, ticker: str, session_date: str, polled_at: str
+    ) -> None:
+        try:
+            levels = await self._rest.get_darkpool_levels(ticker)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                logger.debug("No darkpool levels for %s (404)", ticker)
+                return
+            logger.warning("darkpool levels failed for %s: %s", ticker, exc)
+            return
+
+        if not levels:
+            return
+
+        record = {
+            "_polled_at": polled_at,
+            "ticker": ticker,
+            "data": levels,
+        }
+        self._darkpool_writer.append(record, session_date=session_date)
+        if self._relay is not None:
+            self._relay.publish("darkpool_levels", record, ticker=ticker)

@@ -276,6 +276,15 @@ class YhsRestClient:
             use_etag=True,
         )
 
+    @staticmethod
+    def _extract_next_cursor(
+        payload: dict[str, Any], data: dict[str, Any]
+    ) -> str | None:
+        meta = payload.get("_meta")
+        meta_cursor = meta.get("next_cursor") if isinstance(meta, dict) else None
+        cursor = meta_cursor or payload.get("next_cursor") or data.get("next_cursor")
+        return str(cursor) if cursor else None
+
     async def get_expiry_breakdown(self, ticker: str) -> dict[str, Any]:
         res = await self.request_json(
             "GET",
@@ -322,7 +331,52 @@ class YhsRestClient:
             contracts = data.get("contracts") or []
             all_contracts.extend(contracts)
 
-            cursor = res.data.get("next_cursor") or data.get("next_cursor")
+            cursor = self._extract_next_cursor(res.data, data)
+            if not cursor:
+                break
+
+        meta_snapshot["contracts"] = all_contracts
+        meta_snapshot["returned_contracts"] = len(all_contracts)
+        return meta_snapshot
+
+    async def get_chain_snapshot(
+        self,
+        ticker: str,
+        expiration: str,
+        *,
+        limit: int = 200,
+        max_pages: int = 1,
+    ) -> dict[str, Any]:
+        """Fetch up to max_pages of /v1/options/chain-snapshot/{ticker} (ATM-first with OI)."""
+        all_contracts: list[dict[str, Any]] = []
+        meta_snapshot: dict[str, Any] = {}
+        cursor: str | None = None
+        page = 0
+
+        while page < max_pages:
+            params: dict[str, Any] = {
+                "expiration": expiration,
+                "limit": limit,
+            }
+            if cursor:
+                params["cursor"] = cursor
+
+            res = await self.request_json(
+                "GET",
+                f"/v1/options/chain-snapshot/{ticker}",
+                params=params,
+            )
+            assert res.data is not None
+            data = res.data.get("data", {})
+            if not meta_snapshot:
+                meta_snapshot = {
+                    k: v for k, v in data.items() if k != "contracts"
+                }
+            contracts = data.get("contracts") or []
+            all_contracts.extend(contracts)
+            page += 1
+
+            cursor = self._extract_next_cursor(res.data, data)
             if not cursor:
                 break
 
@@ -363,11 +417,19 @@ class YhsRestClient:
             bars = data.get("bars") or []
             all_bars.extend(bars)
 
-            cursor = res.data.get("next_cursor") or data.get("next_cursor")
+            cursor = self._extract_next_cursor(res.data, data)
             if not cursor:
                 break
 
         return all_bars
+
+    async def get_darkpool_levels(self, ticker: str) -> dict[str, Any]:
+        """Fetch dark pool volume-price levels for a ticker."""
+        res = await self.request_json(
+            "GET", f"/v1/darkpool/volume-price-levels/{ticker}"
+        )
+        assert res.data is not None
+        return res.data.get("data", {})
 
     async def get_volatility_stats(self, ticker: str) -> dict[str, Any]:
         res = await self.request_json("GET", f"/v1/volatility/stats/{ticker}")
