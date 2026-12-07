@@ -647,6 +647,14 @@ def test_war_room_seek_resets_event_log_and_non_spx_ui_guards(tmp_path: Path) ->
         # Strike ladder omits redundant +/- in dSub alongside signed fmtCompactUsd
         assert 'dSub.textContent = "";' in strike_ladder_js
 
+        # Left Y-axis C/P net scaling is locked to combined range and ±1σ cone renders as subtle background
+        bands_js = client.get("/static/js/primitives/bands_vwap.js").text
+        assert "_combinedCpAutoscaleInfo" in bands_js
+        assert "autoscaleInfoProvider: cpAutoscale" in bands_js
+        assert "class EmConeFillPrimitive" in bands_js
+        assert "this.coneFillPrimitive = new EmConeFillPrimitive()" in bands_js
+        assert "rgba(88, 130, 195, 0.055)" in bands_js
+
 
 
 

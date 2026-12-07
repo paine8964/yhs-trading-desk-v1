@@ -164,7 +164,7 @@ class BandsEndLabelsRenderer {
         if (placedYs.some((py) => Math.abs(py - drawY) < 15)) continue;
         placedYs.push(drawY);
 
-        ctx.fillStyle = "rgba(11, 14, 20, 0.88)";
+        ctx.fillStyle = item.bg || "rgba(11, 14, 20, 0.88)";
         ctx.fillRect(drawX - 3, drawY - 7, tw + 6, 14);
         ctx.fillStyle = item.color;
         ctx.fillText(item.label, drawX, drawY + 0.5);
@@ -208,49 +208,161 @@ class BandsEndLabelsPrimitive {
   }
 }
 
+class EmConeFillRenderer {
+  constructor(primitive) {
+    this._p = primitive;
+  }
+
+  draw(target) {
+    const { chart, candleSeries, pairs, enabled } = this._p._state;
+    if (!enabled || !chart || !candleSeries || !Array.isArray(pairs) || pairs.length < 2) {
+      return;
+    }
+
+    target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+      const w = mediaSize.width;
+      const h = mediaSize.height;
+      if (w <= 0 || h <= 0) return;
+
+      const timeScale = chart.timeScale();
+      const upper = [];
+      const lower = [];
+
+      for (const pair of pairs) {
+        const x = timeScale.timeToCoordinate(pair.time);
+        const yUp = candleSeries.priceToCoordinate(pair.up);
+        const yDown = candleSeries.priceToCoordinate(pair.down);
+        if (
+          x === null ||
+          yUp === null ||
+          yDown === null ||
+          !Number.isFinite(x) ||
+          !Number.isFinite(yUp) ||
+          !Number.isFinite(yDown)
+        ) {
+          continue;
+        }
+        upper.push({ x, y: yUp });
+        lower.push({ x, y: yDown });
+      }
+
+      if (upper.length < 2) return;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(upper[0].x, upper[0].y);
+      for (let i = 1; i < upper.length; i += 1) {
+        ctx.lineTo(upper[i].x, upper[i].y);
+      }
+      for (let i = lower.length - 1; i >= 0; i -= 1) {
+        ctx.lineTo(lower[i].x, lower[i].y);
+      }
+      ctx.closePath();
+
+      // Subtle atmospheric slate-blue cone wash behind candlesticks
+      ctx.fillStyle = "rgba(88, 130, 195, 0.055)";
+      ctx.fill();
+      ctx.restore();
+    });
+  }
+}
+
+class EmConeFillPaneView {
+  constructor(primitive) {
+    this._renderer = new EmConeFillRenderer(primitive);
+  }
+  zOrder() {
+    return "bottom";
+  }
+  renderer() {
+    return this._renderer;
+  }
+}
+
+class EmConeFillPrimitive {
+  constructor() {
+    this._requestUpdate = null;
+    this._paneView = new EmConeFillPaneView(this);
+    this._state = { chart: null, candleSeries: null, pairs: [], enabled: false };
+  }
+  attached({ requestUpdate }) {
+    this._requestUpdate = requestUpdate || null;
+  }
+  detached() {
+    this._requestUpdate = null;
+  }
+  updateAllViews() {}
+  paneViews() {
+    return this._state.enabled && this._state.pairs.length >= 2 ? [this._paneView] : [];
+  }
+  setCone(chart, candleSeries, pairs, enabled) {
+    this._state = {
+      chart,
+      candleSeries,
+      pairs: Array.isArray(pairs) ? pairs : [],
+      enabled: Boolean(enabled),
+    };
+    if (this._requestUpdate) this._requestUpdate();
+  }
+}
+
 export class BandsVwapManager {
   constructor(mainChart, candleSeries) {
     this.chart = mainChart;
     this.candleSeries = candleSeries;
+    this._latestPoints = {
+      coneUp: [],
+      coneDown: [],
+      sessUp: [],
+      sessDown: [],
+      spxVwapPts: [],
+      flowVwapPts: [],
+      cNetPts: [],
+      pNetPts: [],
+    };
 
     const L = window.LightweightCharts;
     this.coneUpSeries = mainChart.addSeries(L.LineSeries, {
       priceScaleId: "right",
-      color: "rgba(56, 189, 248, 0.85)",
-      lineWidth: 1.5,
-      lineStyle: L.LineStyle.Dashed,
+      color: "rgba(116, 148, 196, 0.30)",
+      lineWidth: 1,
+      lineStyle: L.LineStyle.Dotted,
       priceLineVisible: false,
-      lastValueVisible: true,
-      title: "+1σ",
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+      title: "",
     });
     this.coneDownSeries = mainChart.addSeries(L.LineSeries, {
       priceScaleId: "right",
-      color: "rgba(56, 189, 248, 0.85)",
-      lineWidth: 1.5,
-      lineStyle: L.LineStyle.Dashed,
+      color: "rgba(116, 148, 196, 0.30)",
+      lineWidth: 1,
+      lineStyle: L.LineStyle.Dotted,
       priceLineVisible: false,
-      lastValueVisible: true,
-      title: "-1σ",
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+      title: "",
     });
 
     this.sessionUpSeries = mainChart.addSeries(L.LineSeries, {
       priceScaleId: "right",
-      color: "rgba(129, 140, 248, 0.85)",
-      lineWidth: 1.4,
+      color: "rgba(129, 140, 248, 0.42)",
+      lineWidth: 1,
       lineStyle: L.LineStyle.Dotted,
       priceLineVisible: false,
-      lastValueVisible: true,
-      title: "日+1σ",
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+      title: "",
       visible: false,
     });
     this.sessionDownSeries = mainChart.addSeries(L.LineSeries, {
       priceScaleId: "right",
-      color: "rgba(129, 140, 248, 0.85)",
-      lineWidth: 1.4,
+      color: "rgba(129, 140, 248, 0.42)",
+      lineWidth: 1,
       lineStyle: L.LineStyle.Dotted,
       priceLineVisible: false,
-      lastValueVisible: true,
-      title: "日-1σ",
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+      title: "",
       visible: false,
     });
 
@@ -275,6 +387,8 @@ export class BandsVwapManager {
       visible: false,
     });
 
+    const cpAutoscale = (baseImpl) => this._combinedCpAutoscaleInfo(baseImpl);
+
     this.cNetSeries = mainChart.addSeries(L.LineSeries, {
       priceScaleId: "left",
       color: "#22d3ee",
@@ -283,6 +397,7 @@ export class BandsVwapManager {
       priceLineVisible: false,
       lastValueVisible: true,
       title: "C净",
+      autoscaleInfoProvider: cpAutoscale,
       priceFormat: {
         type: "custom",
         formatter: (v) => formatCompactUsd(v, true),
@@ -297,11 +412,15 @@ export class BandsVwapManager {
       priceLineVisible: false,
       lastValueVisible: true,
       title: "P净",
+      autoscaleInfoProvider: cpAutoscale,
       priceFormat: {
         type: "custom",
         formatter: (v) => formatCompactUsd(v, true),
       },
     });
+
+    this.coneFillPrimitive = new EmConeFillPrimitive();
+    this.candleSeries.attachPrimitive(this.coneFillPrimitive);
 
     this.endLabelsPrimitive = new BandsEndLabelsPrimitive();
     this.candleSeries.attachPrimitive(this.endLabelsPrimitive);
@@ -319,9 +438,93 @@ export class BandsVwapManager {
     };
   }
 
+  /**
+   * Keep the left Y-axis scaling identical whether C净 alone, P净 alone, or both are enabled,
+   * by always computing the combined [min, max] envelope across both C净 and P净 in the visible range.
+   */
+  _combinedCpAutoscaleInfo(baseImpl) {
+    const base = typeof baseImpl === "function" ? baseImpl() : null;
+    const pts = this._latestPoints || {};
+    const cPts = Array.isArray(pts.cNetPts) ? pts.cNetPts : [];
+    const pPts = Array.isArray(pts.pNetPts) ? pts.pNetPts : [];
+    if (cPts.length === 0 && pPts.length === 0) {
+      return base;
+    }
+
+    let vrFrom = null;
+    let vrTo = null;
+    try {
+      const vr = this.chart.timeScale().getVisibleRange();
+      if (vr && Number.isFinite(Number(vr.from)) && Number.isFinite(Number(vr.to))) {
+        vrFrom = Number(vr.from);
+        vrTo = Number(vr.to);
+      }
+    } catch {
+      // Ignore if chart timeScale is not ready yet
+    }
+
+    const scanBounds = (filterVisible) => {
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (const arr of [cPts, pPts]) {
+        for (const pt of arr) {
+          if (filterVisible && (pt.time < vrFrom || pt.time > vrTo)) continue;
+          if (pt.value < minV) minV = pt.value;
+          if (pt.value > maxV) maxV = pt.value;
+        }
+      }
+      return { minV, maxV };
+    };
+
+    let { minV, maxV } =
+      vrFrom !== null && vrTo !== null ? scanBounds(true) : { minV: Infinity, maxV: -Infinity };
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+      ({ minV, maxV } = scanBounds(false));
+    }
+    if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+      return base;
+    }
+
+    if (base?.priceRange) {
+      if (Number.isFinite(base.priceRange.minValue) && base.priceRange.minValue < minV) {
+        minV = base.priceRange.minValue;
+      }
+      if (Number.isFinite(base.priceRange.maxValue) && base.priceRange.maxValue > maxV) {
+        maxV = base.priceRange.maxValue;
+      }
+    }
+
+    return {
+      priceRange: {
+        minValue: minV,
+        maxValue: maxV,
+      },
+      margins: base?.margins,
+    };
+  }
+
+  _buildConePairs(coneUp, coneDown) {
+    if (!Array.isArray(coneUp) || !Array.isArray(coneDown) || coneUp.length < 2 || coneDown.length < 2) {
+      return [];
+    }
+    const downByTime = new Map();
+    for (const pt of coneDown) {
+      downByTime.set(pt.time, pt.value);
+    }
+    const pairs = [];
+    for (const pt of coneUp) {
+      const dVal = downByTime.get(pt.time);
+      if (Number.isFinite(dVal)) {
+        pairs.push({ time: pt.time, up: pt.value, down: dVal });
+      }
+    }
+    return pairs;
+  }
+
   setFlags(flags) {
     this._lastFlags = { ...this._lastFlags, ...flags };
     this._applyVisibility();
+    this._refreshConeFill();
     this._refreshEndLabels();
   }
 
@@ -340,6 +543,13 @@ export class BandsVwapManager {
     const cpLen = (this._lastState?.overlays?.cp_net_flow?.series || []).length;
     const showLeftAxis = ticker === "SPX" && cpLen > 0 && (Boolean(f.cp_c_net) || Boolean(f.cp_p_net));
     this.chart.priceScale("left").applyOptions({ visible: showLeftAxis });
+  }
+
+  _refreshConeFill() {
+    const f = this._lastFlags;
+    const pts = this._latestPoints || {};
+    const pairs = f.em_cone ? this._buildConePairs(pts.coneUp, pts.coneDown) : [];
+    this.coneFillPrimitive.setCone(this.chart, this.candleSeries, pairs, Boolean(f.em_cone));
   }
 
   update(state, sanitizedCandles, flags) {
@@ -370,6 +580,18 @@ export class BandsVwapManager {
     const cNetPts = alignSeriesToTf(cpSeries, this._lastCandles, tfMin, "c_net");
     const pNetPts = alignSeriesToTf(cpSeries, this._lastCandles, tfMin, "p_net");
 
+    // Store latest aligned points BEFORE setData so autoscaleInfoProvider immediately sees both C净 & P净
+    this._latestPoints = {
+      coneUp,
+      coneDown,
+      sessUp,
+      sessDown,
+      spxVwapPts,
+      flowVwapPts,
+      cNetPts,
+      pNetPts,
+    };
+
     this.coneUpSeries.setData(coneUp);
     this.coneDownSeries.setData(coneDown);
     this.sessionUpSeries.setData(sessUp);
@@ -379,8 +601,8 @@ export class BandsVwapManager {
     this.cNetSeries.setData(cNetPts);
     this.pNetSeries.setData(pNetPts);
 
-    this._latestPoints = { coneUp, coneDown, sessUp, sessDown, spxVwapPts, flowVwapPts };
     this._applyVisibility();
+    this._refreshConeFill();
     this._refreshEndLabels();
   }
 
@@ -392,19 +614,47 @@ export class BandsVwapManager {
 
     if (f.em_cone && pts.coneUp?.length) {
       const last = pts.coneUp[pts.coneUp.length - 1];
-      items.push({ series: this.coneUpSeries, time: last.time, value: last.value, label: `+1σ ${fmtPx(last.value)}`, color: "#38bdf8" });
+      items.push({
+        series: this.coneUpSeries,
+        time: last.time,
+        value: last.value,
+        label: `+1σ ${fmtPx(last.value)}`,
+        color: "#7c9bc8",
+        bg: "rgba(22, 32, 50, 0.72)",
+      });
     }
     if (f.em_cone && pts.coneDown?.length) {
       const last = pts.coneDown[pts.coneDown.length - 1];
-      items.push({ series: this.coneDownSeries, time: last.time, value: last.value, label: `-1σ ${fmtPx(last.value)}`, color: "#38bdf8" });
+      items.push({
+        series: this.coneDownSeries,
+        time: last.time,
+        value: last.value,
+        label: `-1σ ${fmtPx(last.value)}`,
+        color: "#7c9bc8",
+        bg: "rgba(22, 32, 50, 0.72)",
+      });
     }
     if (f.em_session && pts.sessUp?.length) {
       const last = pts.sessUp[pts.sessUp.length - 1];
-      items.push({ series: this.sessionUpSeries, time: last.time, value: last.value, label: `日+1σ ${fmtPx(last.value)}`, color: "#818cf8" });
+      items.push({
+        series: this.sessionUpSeries,
+        time: last.time,
+        value: last.value,
+        label: `日+1σ ${fmtPx(last.value)}`,
+        color: "#94a3b8",
+        bg: "rgba(22, 32, 50, 0.72)",
+      });
     }
     if (f.em_session && pts.sessDown?.length) {
       const last = pts.sessDown[pts.sessDown.length - 1];
-      items.push({ series: this.sessionDownSeries, time: last.time, value: last.value, label: `日-1σ ${fmtPx(last.value)}`, color: "#818cf8" });
+      items.push({
+        series: this.sessionDownSeries,
+        time: last.time,
+        value: last.value,
+        label: `日-1σ ${fmtPx(last.value)}`,
+        color: "#94a3b8",
+        bg: "rgba(22, 32, 50, 0.72)",
+      });
     }
     if (f.spx_vwap && pts.spxVwapPts?.length) {
       const last = pts.spxVwapPts[pts.spxVwapPts.length - 1];
