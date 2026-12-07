@@ -366,6 +366,35 @@ def test_gex_fusion_standard_oi_divergence_gamma_flip_repair_and_flip_crossing_s
     assert eng.latest("TSLA") is None
 
 
+def test_sparse_top5_dealer_gex_before_heatmap_preserves_valid_gamma_flip() -> None:
+    eng = GexFusionEngine()
+    # All Top-5 ranked nodes sit strictly above spot/gamma_flip (e.g. 7330..7425)
+    # while on_dealer_gex arrives before any on_dealer_heatmap.
+    gex = DealerGexSnapshot(
+        ticker="SPX",
+        snapshot_at_utc=parse_utc_ts("2026-12-04T15:15:00Z"),
+        spot_usd=7322.05,
+        total_gex_usd=27_697_777.0,
+        king_strike_usd=7330.0,
+        gamma_flip_usd=7325.53,
+        call_wall_strike_usd=7380.0,
+        put_wall_strike_usd=7300.0,
+        strikes=[
+            DealerGexNode(7330.0, 2_781_353.0, "king", 1, 1.0),
+            DealerGexNode(7350.0, 1_900_000.0, "gatekeeper", 2, 0.7),
+            DealerGexNode(7380.0, 2_200_000.0, None, 3, 0.8),
+            DealerGexNode(7400.0, -1_500_000.0, None, 4, 0.5),
+            DealerGexNode(7425.0, 1_100_000.0, None, 5, 0.4),
+        ],
+    )
+    state, events = eng.on_dealer_gex(gex)
+    assert events == []
+    assert state.walls_repaired is False
+    assert state.gamma_flip == pytest.approx(7325.53)
+    assert state.call_wall == 7380.0
+    assert state.put_wall == 7300.0
+
+
 def test_expected_move_cone_equals_session_at_0930_open() -> None:
     em = ExpectedMoveTracker()
     pt = em.on_iv(

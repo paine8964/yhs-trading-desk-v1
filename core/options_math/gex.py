@@ -292,7 +292,8 @@ class GexFusionEngine:
             total_gex = _finite_float(snap.total_gex_usd) or 0.0
             top_nodes = list(snap.strikes)
 
-            if bucket.heatmap_profile:
+            has_full_dealer_surface = bool(bucket.heatmap_profile)
+            if has_full_dealer_surface:
                 dealer_profile = dict(bucket.heatmap_profile)
             else:
                 dealer_profile = {
@@ -315,6 +316,7 @@ class GexFusionEngine:
                 spot=spot,
                 dealer_profile=dealer_profile,
                 std_profile=std_profile,
+                has_full_dealer_surface=has_full_dealer_surface,
             )
         elif bucket.heatmap_profile:
             assert bucket.heatmap_as_of is not None and bucket.heatmap_spot is not None
@@ -369,12 +371,18 @@ class GexFusionEngine:
         spot: float,
         dealer_profile: dict[float, float],
         std_profile: dict[float, float],
+        has_full_dealer_surface: bool = False,
     ) -> tuple[float | None, float | None, float | None, bool]:
         raw_cw = _finite_float(snap.call_wall_strike_usd)
         raw_pw = _finite_float(snap.put_wall_strike_usd)
         raw_flip = _finite_float(snap.gamma_flip_usd)
 
-        profiles = [p for p in (dealer_profile, std_profile) if p]
+        repair_order = (
+            (dealer_profile, std_profile)
+            if has_full_dealer_surface
+            else (std_profile, dealer_profile)
+        )
+        profiles = [p for p in repair_order if p]
         walls_collapsed = (
             raw_cw is None
             or raw_pw is None
@@ -408,7 +416,7 @@ class GexFusionEngine:
 
         bound_prof = (
             dealer_profile
-            if len(dealer_profile) >= 2
+            if (has_full_dealer_surface and len(dealer_profile) >= 2)
             else (std_profile if len(std_profile) >= 2 else None)
         )
         out_of_bounds = False
