@@ -103,13 +103,19 @@ def test_api_sessions_state_playback_and_ws_stream() -> None:
 def test_dev_map_and_root_endpoints(tmp_path: Path) -> None:
     archive = tmp_path / "data_lake" / "archive"
     archive.mkdir(parents=True)
-    app = create_app(archive_root=archive, initial_mode="replay", auto_start=False)
+    missing_static = tmp_path / "missing_static"
+    app = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        auto_start=False,
+        static_dir=missing_static,
+    )
     with TestClient(app) as client:
         # Missing dev_map.html -> 404 JSON
         r_missing_map = client.get("/dev-map")
         assert r_missing_map.status_code == 404
 
-        # Missing web/static/index.html -> clean 404 JSON
+        # Missing static index.html -> clean 404 JSON
         r_root = client.get("/")
         assert r_root.status_code == 404
 
@@ -510,5 +516,59 @@ def test_startup_and_reload_error_cleanup(tmp_path: Path) -> None:
         assert close_calls == 1
         assert ctrl2._replay_feed is None
     assert ctrl2._duck_con is None
+
+
+def test_war_room_static_assets_and_index_smoke(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    _write_synthetic_session(archive, "2026-12-08")
+    app = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        initial_date="2026-12-08",
+        auto_start=False,
+    )
+    with TestClient(app) as client:
+        r_root = client.get("/")
+        assert r_root.status_code == 200
+        assert "text/html" in r_root.headers.get("content-type", "")
+        html = r_root.text
+        for ref in (
+            "war_room.css",
+            "lightweight-charts.standalone.production.js",
+            "layer_registry.js",
+            "app.js",
+        ):
+            assert ref in html
+
+        # Vendor bundle must load before module app.js
+        assert html.index("lightweight-charts.standalone.production.js") < html.index("app.js")
+
+        assets = [
+            ("/static/css/war_room.css", "text/css"),
+            ("/static/vendor/lightweight-charts.standalone.production.js", "javascript"),
+            ("/static/js/layer_registry.js", "javascript"),
+            ("/static/js/primitives/gex_profile.js", "javascript"),
+            ("/static/js/primitives/darkpool_levels.js", "javascript"),
+            ("/static/js/primitives/bands_vwap.js", "javascript"),
+            ("/static/js/components/strike_ladder.js", "javascript"),
+            ("/static/js/components/event_log.js", "javascript"),
+            ("/static/js/components/flow_tape.js", "javascript"),
+            ("/static/js/app.js", "javascript"),
+        ]
+        for url, expected_ct in assets:
+            resp = client.get(url)
+            assert resp.status_code == 200, f"Asset {url} returned {resp.status_code}"
+            assert len(resp.content) > 0, f"Asset {url} is empty"
+            ct = resp.headers.get("content-type", "").lower()
+            assert expected_ct in ct, f"Asset {url} unexpected content-type {ct!r}"
+
+        # Verify vendor v5 markers & absence of deprecated v4 series constructors
+        vendor_text = client.get("/static/vendor/lightweight-charts.standalone.production.js").text
+        assert "5.3.0" in vendor_text
+        app_text = client.get("/static/js/app.js").text
+        assert "CandlestickSeries" in app_text
+        assert "addCandlestickSeries" not in app_text
+        assert "addLineSeries" not in app_text
+
 
 

@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>YHS SPX War Room · 0DTE 实盘作战终端</title>
+  <link rel="stylesheet" href="/static/css/war_room.css" />
+  <link rel="modulepreload" href="/static/js/layer_registry.js" />
+</head>
+<body>
+  <!-- Top Structural Shift Alert Toast Banner -->
+  <div id="shift-alert-banner" class="alert-banner hidden" role="alert">
+    <div class="alert-banner-left">
+      <span class="alert-pill">⚡ 结构移位</span>
+      <span id="shift-alert-title" class="alert-title"></span>
+      <span id="shift-alert-detail" class="alert-detail"></span>
+    </div>
+    <button id="shift-alert-close" class="alert-close" type="button" title="关闭提示">×</button>
+  </div>
+
+  <!-- Row 1: Primary Workstation Bar -->
+  <header class="topbar">
+    <div class="topbar-group topbar-brand">
+      <span class="brand-mark">YHS</span>
+      <span class="brand-title">SPX WAR ROOM</span>
+      <span class="brand-tag">M1</span>
+    </div>
+
+    <div class="topbar-group ticker-bar" id="ticker-bar">
+      <div class="pill-group" id="ticker-pills">
+        <button type="button" class="pill active" data-ticker="SPX">SPX</button>
+        <button type="button" class="pill" data-ticker="VIX">VIX</button>
+        <button type="button" class="pill" data-ticker="SPY">SPY</button>
+        <button type="button" class="pill" data-ticker="QQQ">QQQ</button>
+        <button type="button" class="pill" data-ticker="DIA">DIA</button>
+        <button type="button" class="pill" data-ticker="IWM">IWM</button>
+        <button type="button" class="pill" data-ticker="TSLA">TSLA</button>
+        <button type="button" class="pill" data-ticker="MU">MU</button>
+        <button type="button" class="pill" data-ticker="BE">BE</button>
+      </div>
+      <select id="ticker-extra-select" class="compact-select" title="更多标的 (需采集器已订阅)">
+        <option value="">+ 更多</option>
+        <option value="NVDA">NVDA</option>
+        <option value="AAPL">AAPL</option>
+        <option value="MSFT">MSFT</option>
+        <option value="META">META</option>
+        <option value="AMZN">AMZN</option>
+        <option value="GOOGL">GOOGL</option>
+        <option value="AMD">AMD</option>
+      </select>
+    </div>
+
+    <div class="topbar-group spot-summary" id="spot-regime-badge">
+      <span class="spot-price num" id="top-spot-price">--</span>
+      <span class="regime-pill neutral" id="top-regime-pill">γ --</span>
+      <span class="guard-pill hidden" id="top-wall-guard" title="触发防坍缩守卫，已从 Heatmap / Standard OI 重建墙体">WALL GUARD</span>
+    </div>
+
+    <div class="topbar-group playback-bar">
+      <div class="segmented" id="mode-switcher">
+        <button type="button" class="seg-btn" data-mode="live">LIVE</button>
+        <button type="button" class="seg-btn active" data-mode="replay">REPLAY</button>
+      </div>
+
+      <div class="session-wrap" id="session-wrap">
+        <select id="session-select" class="compact-select" title="选择归档交易日"></select>
+        <span id="session-rth-badge" class="rth-badge neutral">--</span>
+      </div>
+
+      <div class="replay-controls" id="replay-controls">
+        <button id="btn-play-pause" type="button" class="ctrl-btn" title="播放 / 暂停">⏸ 暂停</button>
+        <select id="speed-select" class="compact-select" title="回放倍速">
+          <option value="1">1x</option>
+          <option value="5">5x</option>
+          <option value="10" selected>10x</option>
+          <option value="30">30x</option>
+          <option value="60">60x</option>
+        </select>
+        <input id="seek-et-input" class="seek-input num" type="text" maxlength="8" placeholder="HH:MM ET" value="10:30" title="输入美东时间 HH:MM 或 HH:MM:SS" />
+        <button id="btn-seek-et" type="button" class="ctrl-btn accent">跳转</button>
+      </div>
+    </div>
+
+    <div class="topbar-group topbar-right">
+      <span id="et-clock-pill" class="clock-pill num">--:--:-- ET</span>
+      <span id="ws-status-pill" class="ws-pill connecting">● 连接中</span>
+      <a href="/dev-map" target="_blank" rel="noopener" class="nav-link" title="打开项目研发地图">Dev Map ↗</a>
+    </div>
+  </header>
+
+  <!-- Row 2: Timeframes, Rolling Windows, Right Bar Mode, and Modular LayerRegistry -->
+  <section class="toolbar">
+    <div class="toolbar-group">
+      <span class="toolbar-label">周期</span>
+      <div class="pill-group" id="tf-pills">
+        <button type="button" class="pill active" data-tf="1">1m</button>
+        <button type="button" class="pill" data-tf="2">2m</button>
+        <button type="button" class="pill" data-tf="3">3m</button>
+        <button type="button" class="pill" data-tf="5">5m</button>
+        <button type="button" class="pill" data-tf="10">10m</button>
+        <button type="button" class="pill" data-tf="15">15m</button>
+        <button type="button" class="pill" data-tf="30">30m</button>
+        <button type="button" class="pill" data-tf="60">60m</button>
+      </div>
+    </div>
+
+    <div class="toolbar-divider"></div>
+
+    <div class="toolbar-group">
+      <label class="toolbar-label" for="flow-win-select">C/P净</label>
+      <select id="flow-win-select" class="compact-select">
+        <option value="1">1m</option>
+        <option value="2">2m</option>
+        <option value="3">3m</option>
+        <option value="5">5m</option>
+        <option value="10" selected>10m</option>
+        <option value="15">15m</option>
+        <option value="30">30m</option>
+        <option value="all">全天</option>
+      </select>
+    </div>
+
+    <div class="toolbar-group">
+      <label class="toolbar-label" for="delta-win-select">净Delta</label>
+      <select id="delta-win-select" class="compact-select">
+        <option value="session" selected>全天</option>
+        <option value="5">5m</option>
+        <option value="15">15m</option>
+        <option value="30">30m</option>
+      </select>
+    </div>
+
+    <div class="toolbar-group">
+      <span class="toolbar-label">右轴柱</span>
+      <div class="segmented compact" id="right-bar-mode">
+        <button type="button" class="seg-btn active" data-mode="dealer">Dealer GEX</button>
+        <button type="button" class="seg-btn" data-mode="standard_oi">Standard OI</button>
+        <button type="button" class="seg-btn" data-mode="delta_thrust">净Delta</button>
+      </div>
+    </div>
+
+    <div class="toolbar-divider"></div>
+
+    <div class="toolbar-group layer-strip-wrap">
+      <div id="layer-toolbar" class="layer-toolbar"></div>
+      <div class="roadmap-preview-chips">
+        <button type="button" class="layer-chip disabled" disabled title="Step 2 (M2) 路线图功能: 四门100分制因果点火/反转打分">⚡脉冲(M2)</button>
+        <button type="button" class="layer-chip disabled" disabled title="Step 3 (M3) 路线图功能: ICT-Pro-v10 Macro/CISD/FVG/SMT">ICT(M3)</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Playback / API transient error bar -->
+  <div id="toast-error" class="toast-error hidden"></div>
+
+  <!-- Main 3-Column Institutional Workstation Grid -->
+  <main class="workspace-grid">
+    <!-- Column 1: Left/Center Dual-Chart Stage -->
+    <section class="col-charts">
+      <div class="panel main-chart-panel">
+        <div id="chart-hud" class="chart-hud">
+          <div class="hud-row">
+            <span class="hud-symbol" id="hud-symbol">SPX · 1m</span>
+            <span class="hud-ohlc num" id="hud-ohlc">O -- H -- L -- C --</span>
+            <span class="hud-tag num" id="hud-iv">IV --</span>
+            <span class="hud-guard hidden" id="hud-walls-repaired">墙体防坍缩修复</span>
+          </div>
+          <div class="hud-row hud-metrics num">
+            <span class="hud-kv cyan">C净 <b id="hud-c-net">--</b></span>
+            <span class="hud-kv purple">P净 <b id="hud-p-net">--</b></span>
+            <span class="hud-kv neutral">差 <b id="hud-cp-diff">--</b></span>
+            <span class="hud-kv emerald">NET <b id="hud-net-bias">--</b></span>
+            <span class="hud-kv sky">±1σ <b id="hud-em-bounds">--</b></span>
+            <span class="hud-kv gold">VWAP <b id="hud-vwap">--</b></span>
+            <span class="hud-kv blue">DP <b id="hud-dp-top">--</b></span>
+          </div>
+        </div>
+        <div id="main-chart" class="chart-canvas"></div>
+      </div>
+
+      <div class="panel sub-chart-panel">
+        <div class="sub-chart-header">
+          <div class="sub-chart-title">
+            <span class="dot-emerald"></span>
+            <span>NET ASK-BUY BIAS</span>
+            <span class="sub-hint">(C净 - P净 累计主动买偏 · 剔除 Mid)</span>
+          </div>
+          <div class="sub-chart-stats num" id="net-bias-hud">
+            <span>当前: <b id="bias-cur-val">--</b></span>
+            <span>1m净柱: <b id="bias-bar-val">--</b></span>
+            <span>峰值: <b id="bias-peak-val">--</b></span>
+            <span>谷值: <b id="bias-trough-val">--</b></span>
+          </div>
+        </div>
+        <div id="bias-chart" class="chart-canvas"></div>
+      </div>
+    </section>
+
+    <!-- Column 2: Middle Strike Ladder -->
+    <aside class="col-ladder panel" id="strike-ladder-panel"></aside>
+
+    <!-- Column 3: Right Event Log + Live Whale Flow Tape -->
+    <aside class="col-side">
+      <section class="panel side-events" id="event-log-panel"></section>
+      <section class="panel side-tape" id="flow-tape-panel"></section>
+    </aside>
+  </main>
+
+  <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
