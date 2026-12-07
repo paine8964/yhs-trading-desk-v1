@@ -1,0 +1,896 @@
+"""Unified Live Relay and Historical Parquet Replay feeds driving CoreEngine."""
+
+from __future__ import annotations
+
+import asyncio
+import heapq
+import inspect
+import json
+import logging
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+
+import duckdb
+import httpx
+import websockets
+from websockets.exceptions import ConnectionClosed
+
+from core.engine.clock import ET_ZONE
+from core.engine.runtime import CoreEngine
+from core.engine.schemas import EventEnvelope, OhlcBar, SignalEvent, parse_utc_ts
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CORE_TICKERS: tuple[str, ...] = (
+    "SPX",
+    "VIX",
+    "SPY",
+    "QQQ",
+    "DIA",
+    "IWM",
+    "TSLA",
+    "MU",
+    "BE",
+)
+
+_IGNORE_WS_CHANNELS = frozenset({"hello", "heartbeat", "ping", "pong", "subscribed", "ack"})
+
+
+async def _invoke_callback(
+    cb: Callable[[list[SignalEvent]], Any] | None, signals: list[SignalEvent]
+) -> None:
+    if cb is None:
+        return
+    res = cb(signals)
+    if inspect.isawaitable(res):
+        await res
+
+
+def _to_naive_utc(dt: datetime) -> datetime:
+    norm = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return norm.replace(tzinfo=None)
+
+
+def _duck_ts_to_utc(val: Any) -> datetime:
+    if type(val) is datetime:
+        if val.tzinfo is None:
+            return val.replace(tzinfo=timezone.utc)
+        if val.tzinfo is timezone.utc:
+            return val
+        return val.astimezone(timezone.utc)
+    return parse_utc_ts(val)
+
+
+def _derive_relay_urls(
+    hub_url: str, tickers: tuple[str, ...]
+) -> tuple[str, str]:
+    parsed = urlsplit(hub_url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme in ("http", "https"):
+        ws_scheme = "wss" if scheme == "https" else "ws"
+        http_scheme = scheme
+    elif scheme in ("ws", "wss"):
+        ws_scheme = scheme
+        http_scheme = "https" if scheme == "wss" else "http"
+    else:
+        raise ValueError(f"Unsupported hub_url scheme in {hub_url!r}")
+
+    ws_path = parsed.path or "/relay"
+    if ws_path == "/":
+        ws_path = "/relay"
+
+    query_dict = parse_qs(parsed.query, keep_blank_values=False)
+    if tickers and "tickers" not in query_dict:
+        query_dict["tickers"] = [",".join(tickers)]
+    ws_query = urlencode(query_dict, doseq=True)
+
+    ws_url = urlunsplit((ws_scheme, parsed.netloc, ws_path, ws_query, ""))
+    http_base = urlunsplit((http_scheme, parsed.netloc, "", "", ""))
+    return ws_url, http_base
+
+
+def _parse_ws_envelope(raw_msg: str | bytes) -> EventEnvelope | None:
+    if isinstance(raw_msg, bytes):
+        raw_msg = raw_msg.decode("utf-8", errors="replace")
+    try:
+        msg = json.loads(raw_msg)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(msg, dict):
+        return None
+
+    channel = str(msg.get("channel") or msg.get("type") or "").strip().lower()
+    if not channel or channel in _IGNORE_WS_CHANNELS:
+        return None
+
+    raw_ts = msg.get("ts_utc")
+    try:
+        ts_utc = parse_utc_ts(raw_ts) if raw_ts is not None else datetime.now(timezone.utc)
+    except ValueError:
+        ts_utc = datetime.now(timezone.utc)
+
+    seq_raw = msg.get("seq", 0)
+    try:
+        seq = max(0, int(seq_raw))
+    except (TypeError, ValueError):
+        seq = 0
+
+    data = msg.get("data")
+    if not isinstance(data, dict):
+        data = {}
+
+    return EventEnvelope(
+        seq=seq,
+        channel=channel,
+        ticker=str(msg.get("ticker") or "").strip().upper(),
+        ts_utc=ts_utc,
+        data=data,
+    )
+
+
+class RelayLiveFeed:
+    """Connects to Dell ThinRelayHub with exact-once `/bootstrap/{ticker}` seq cutover."""
+
+    def __init__(
+        self,
+        hub_url: str,
+        engine: CoreEngine,
+        tickers: tuple[str, ...] = DEFAULT_CORE_TICKERS,
+        relay_token: str = "",
+        primary_ticker: str = "SPX",
+    ) -> None:
+        self.hub_url = hub_url
+        self.engine = engine
+        self.tickers = tuple(t.strip().upper() for t in tickers if t.strip())
+        self.relay_token = relay_token.strip()
+        self.primary_ticker = primary_ticker.strip().upper() or "SPX"
+        self.ws_url, self.http_base_url = _derive_relay_urls(hub_url, self.tickers)
+
+    async def _fetch_bootstrap_and_snapshots(
+        self, client: httpx.AsyncClient
+    ) -> tuple[str, Any]:
+        try:
+            resp = await client.get(f"/bootstrap/{self.primary_ticker}")
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, dict) and payload.get("enabled", True):
+                    return "bootstrap", payload
+        except httpx.HTTPError as exc:
+            logger.warning("Bootstrap fetch failed, falling back to /snapshots: %s", exc)
+
+        try:
+            snap_resp = await client.get("/snapshots")
+            if snap_resp.status_code == 200:
+                snap_body = snap_resp.json()
+                snaps = snap_body.get("snapshots") if isinstance(snap_body, dict) else []
+                return "snapshots", snaps if isinstance(snaps, list) else []
+        except httpx.HTTPError as exc:
+            logger.warning("Snapshots fallback fetch failed: %s", exc)
+
+        return "none", None
+
+    async def _consume_once(
+        self,
+        stop_event: asyncio.Event,
+        on_update: Callable[[list[SignalEvent]], Any] | None,
+    ) -> None:
+        headers: dict[str, str] = {}
+        if self.relay_token:
+            headers["Authorization"] = f"Bearer {self.relay_token}"
+
+        async with httpx.AsyncClient(
+            base_url=self.http_base_url,
+            headers=headers,
+            timeout=httpx.Timeout(10.0),
+        ) as http_client:
+            async with websockets.connect(
+                self.ws_url,
+                additional_headers=headers or None,
+                ping_interval=20,
+                ping_timeout=20,
+                max_size=4 * 1024 * 1024,
+            ) as ws:
+                buffered: list[EventEnvelope] = []
+                boot_task = asyncio.create_task(
+                    self._fetch_bootstrap_and_snapshots(http_client)
+                )
+                recv_task: asyncio.Task[str | bytes] | None = None
+
+                try:
+                    while not boot_task.done() and not stop_event.is_set():
+                        if recv_task is None:
+                            recv_task = asyncio.create_task(ws.recv())
+                        done, _ = await asyncio.wait(
+                            {boot_task, recv_task},
+                            timeout=0.5,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if recv_task in done:
+                            raw = recv_task.result()
+                            recv_task = None
+                            env = _parse_ws_envelope(raw)
+                            if env is not None:
+                                buffered.append(env)
+                finally:
+                    if recv_task is not None and not recv_task.done():
+                        recv_task.cancel()
+                        await asyncio.gather(recv_task, return_exceptions=True)
+
+                if stop_event.is_set():
+                    if not boot_task.done():
+                        boot_task.cancel()
+                        await asyncio.gather(boot_task, return_exceptions=True)
+                    return
+
+                mode, payload = await boot_task
+                cutover_signals: list[SignalEvent] = []
+                if mode == "bootstrap" and isinstance(payload, dict):
+                    self.engine.hydrate_from_bootstrap(payload)
+                elif mode == "snapshots" and isinstance(payload, list):
+                    for item in payload:
+                        if not isinstance(item, dict):
+                            continue
+                        raw_ts = item.get("ts_utc")
+                        try:
+                            ts_utc = (
+                                parse_utc_ts(raw_ts)
+                                if raw_ts is not None
+                                else datetime.now(timezone.utc)
+                            )
+                        except ValueError:
+                            ts_utc = datetime.now(timezone.utc)
+                        env = EventEnvelope(
+                            seq=int(item.get("seq") or 0),
+                            channel=str(item.get("channel") or ""),
+                            ticker=str(item.get("ticker") or ""),
+                            ts_utc=ts_utc,
+                            data=item.get("data") if isinstance(item.get("data"), dict) else {},
+                        )
+                        cutover_signals.extend(self.engine.on_event(env))
+
+                for env in buffered:
+                    cutover_signals.extend(self.engine.on_event(env))
+
+                if mode != "none" or buffered:
+                    await _invoke_callback(on_update, cutover_signals)
+
+                stop_wait_task = asyncio.create_task(stop_event.wait())
+                try:
+                    while not stop_event.is_set():
+                        msg_task = asyncio.create_task(ws.recv())
+                        done, _ = await asyncio.wait(
+                            {msg_task, stop_wait_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if stop_wait_task in done:
+                            if not msg_task.done():
+                                msg_task.cancel()
+                                await asyncio.gather(msg_task, return_exceptions=True)
+                            break
+                        raw_msg = msg_task.result()
+                        env = _parse_ws_envelope(raw_msg)
+                        if env is None:
+                            continue
+                        signals = self.engine.on_event(env)
+                        await _invoke_callback(on_update, signals)
+                finally:
+                    if not stop_wait_task.done():
+                        stop_wait_task.cancel()
+                        await asyncio.gather(stop_wait_task, return_exceptions=True)
+
+    async def run(
+        self,
+        stop_event: asyncio.Event,
+        on_update: Callable[[list[SignalEvent]], Any] | None = None,
+    ) -> None:
+        """Stream live frames from ThinRelayHub with reconnect backoff until stop_event is set."""
+        backoff_sec = 1.0
+        while not stop_event.is_set():
+            try:
+                await self._consume_once(stop_event, on_update)
+                backoff_sec = 1.0
+            except asyncio.CancelledError:
+                raise
+            except (ConnectionClosed, OSError, httpx.HTTPError, websockets.WebSocketException) as exc:
+                if stop_event.is_set():
+                    break
+                logger.warning(
+                    "RelayLiveFeed disconnected (%s); reconnecting in %.1fs",
+                    exc,
+                    backoff_sec,
+                )
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=backoff_sec)
+                except asyncio.TimeoutError:
+                    pass
+                backoff_sec = min(backoff_sec * 2.0, 60.0)
+
+
+def _read_speed(speed_ref: Any) -> float:
+    val: Any = 1.0
+    if callable(speed_ref):
+        val = speed_ref()
+    elif isinstance(speed_ref, dict):
+        val = speed_ref.get("speed", 1.0)
+    elif isinstance(speed_ref, (list, tuple)):
+        val = speed_ref[0] if speed_ref else 1.0
+    elif speed_ref is not None:
+        val = speed_ref
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return 1.0
+    return max(0.1, num)
+
+
+class ParquetReplayFeed:
+    """Single-connection DuckDB chunked Parquet replay engine aligned to CoreEngine."""
+
+    def __init__(
+        self,
+        archive_root: Path | str,
+        engine: CoreEngine,
+        session_date: str,
+        tickers: tuple[str, ...] = DEFAULT_CORE_TICKERS,
+        chunk_minutes: int = 15,
+    ) -> None:
+        self.archive_root = Path(archive_root)
+        self.engine = engine
+        self.session_date = session_date.strip()
+        self.tickers = tuple(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))
+        self._chunk_minutes = max(1, int(chunk_minutes))
+
+        self._con: duckdb.DuckDBPyConnection | None = duckdb.connect(database=":memory:")
+        self._con.execute("SET memory_limit='8GB'")
+        self._con.execute("SET preserve_insertion_order=false")
+        self._duck_lock = threading.RLock()
+
+        self._loaded = False
+        self._globs: dict[str, str | None] = {}
+        self.first_ws_ts: datetime | None = None
+        self.last_event_ts: datetime | None = None
+        self.cursor_ts: datetime | None = None
+        self.events_processed: int = 0
+
+        self._warmup_bars: dict[str, list[OhlcBar]] = {}
+        self._warmup_idx: dict[str, int] = {}
+        self._rest_events: list[tuple[datetime, int, str, str, dict[str, Any]]] = []
+        self._rest_idx: int = 0
+
+    def __enter__(self) -> ParquetReplayFeed:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying DuckDB connection cleanly."""
+        with self._duck_lock:
+            if self._con is not None:
+                self._con.close()
+                self._con = None
+
+    def _require_con(self) -> duckdb.DuckDBPyConnection:
+        if self._con is None:
+            raise RuntimeError("ParquetReplayFeed connection is closed")
+        return self._con
+
+    def _stream_glob(self, stream: str) -> str | None:
+        session_dir = self.archive_root / stream / f"session_date={self.session_date}"
+        if not session_dir.is_dir() or not any(session_dir.glob("*.parquet")):
+            return None
+        return (session_dir / "*.parquet").as_posix()
+
+    def _ticker_placeholders(self) -> str:
+        return ", ".join("?" for _ in self.tickers)
+
+    def load(self) -> None:
+        """Discover session bounds, pre-WS rest_bars_1m warmup, and small REST snapshots."""
+        with self._duck_lock:
+            con = self._require_con()
+            streams = (
+                "rest_bars_1m",
+                "ws_index_price",
+                "ws_stock_trades",
+                "ws_flow",
+                "rest_dealer_gex",
+                "rest_dealer_heatmap",
+                "rest_chain_snapshot",
+                "rest_chain_greeks",
+                "rest_darkpool_levels",
+            )
+            self._globs = {s: self._stream_glob(s) for s in streams}
+
+            self._discover_time_bounds(con)
+            self._load_warmup_bars(con)
+            self._load_rest_events(con)
+            self._reset_cursors()
+            self._loaded = True
+
+    def _reset_cursors(self) -> None:
+        self.cursor_ts = None
+        self.events_processed = 0
+        self._rest_idx = 0
+        self._warmup_idx = {tk: 0 for tk in self._warmup_bars}
+
+    def _discover_time_bounds(self, con: duckdb.DuckDBPyConnection) -> None:
+        ws_mins: list[datetime] = []
+        all_maxs: list[datetime] = []
+        tk_list = list(self.tickers)
+        ph = self._ticker_placeholders()
+
+        idx_g = self._globs.get("ws_index_price")
+        if idx_g and tk_list:
+            row = con.execute(
+                f"SELECT MIN(as_of), MAX(as_of) FROM read_parquet(?) WHERE ticker IN ({ph})",
+                [idx_g, *tk_list],
+            ).fetchone()
+            if row and row[0] is not None:
+                ws_mins.append(parse_utc_ts(row[0]))
+                all_maxs.append(parse_utc_ts(row[1]))
+
+        tr_g = self._globs.get("ws_stock_trades")
+        if tr_g and tk_list:
+            row = con.execute(
+                f"SELECT MIN(reported_at), MAX(reported_at) FROM read_parquet(?) WHERE ticker IN ({ph})",
+                [tr_g, *tk_list],
+            ).fetchone()
+            if row and row[0] is not None:
+                ws_mins.append(parse_utc_ts(row[0]))
+                all_maxs.append(parse_utc_ts(row[1]))
+
+        fl_g = self._globs.get("ws_flow")
+        if fl_g:
+            row = con.execute(
+                """
+                SELECT
+                    MIN(COALESCE(occurred_at, bucket_end_at, bucket_start_at, _received_at)),
+                    MAX(COALESCE(occurred_at, bucket_end_at, bucket_start_at, _received_at))
+                FROM read_parquet(?)
+                WHERE ticker = 'SPX'
+                """,
+                [fl_g],
+            ).fetchone()
+            if row and row[0] is not None:
+                ws_mins.append(parse_utc_ts(row[0]))
+                all_maxs.append(parse_utc_ts(row[1]))
+
+        self.first_ws_ts = min(ws_mins) if ws_mins else None
+        self.last_event_ts = max(all_maxs) if all_maxs else None
+
+    def _load_warmup_bars(self, con: duckdb.DuckDBPyConnection) -> None:
+        self._warmup_bars.clear()
+        bars_g = self._globs.get("rest_bars_1m")
+        if not bars_g or not self.tickers:
+            return
+
+        ph = self._ticker_placeholders()
+        params: list[Any] = [bars_g, *self.tickers]
+        where_ws = ""
+        if self.first_ws_ts is not None:
+            where_ws = " AND bar_at < ?"
+            params.append(_to_naive_utc(self.first_ws_ts))
+
+        rows = con.execute(
+            f"""
+            SELECT ticker, bar_at, open_usd, high_usd, low_usd, close_usd, volume_shares
+            FROM read_parquet(?)
+            WHERE ticker IN ({ph}){where_ws}
+            ORDER BY ticker ASC, bar_at ASC
+            """,
+            params,
+        ).fetchall()
+
+        for tk, bar_at, o, h, l_px, c, vol in rows:
+            if bar_at is None or o is None or h is None or l_px is None or c is None:
+                continue
+            b_start = parse_utc_ts(bar_at)
+            norm_tk = str(tk).strip().upper()
+            self._warmup_bars.setdefault(norm_tk, []).append(
+                OhlcBar(
+                    bar_start_utc=b_start,
+                    bar_end_utc=b_start + timedelta(minutes=1),
+                    open=float(o),
+                    high=float(h),
+                    low=float(l_px),
+                    close=float(c),
+                    volume=int(vol or 0),
+                )
+            )
+
+    def _load_rest_events(self, con: duckdb.DuckDBPyConnection) -> None:
+        self._rest_events.clear()
+        if not self.tickers:
+            return
+        ph = self._ticker_placeholders()
+        tk_list = list(self.tickers)
+
+        hm_g = self._globs.get("rest_dealer_heatmap")
+        if hm_g:
+            rows = con.execute(
+                f"SELECT ticker, _polled_at, data FROM read_parquet(?) WHERE ticker IN ({ph})",
+                [hm_g, *tk_list],
+            ).fetchall()
+            for tk, polled_at, data in rows:
+                if not isinstance(data, dict):
+                    continue
+                raw_ts = polled_at or data.get("generated_at")
+                if raw_ts is None:
+                    continue
+                ts_utc = parse_utc_ts(raw_ts)
+                self._rest_events.append(
+                    (
+                        ts_utc,
+                        10,
+                        "dealer_heatmap",
+                        str(tk).strip().upper(),
+                        {"_polled_at": polled_at, "ticker": tk, "data": data},
+                    )
+                )
+
+        gex_g = self._globs.get("rest_dealer_gex")
+        if gex_g:
+            rows = con.execute(
+                f"SELECT ticker, _polled_at, data FROM read_parquet(?) WHERE ticker IN ({ph})",
+                [gex_g, *tk_list],
+            ).fetchall()
+            for tk, polled_at, data in rows:
+                if not isinstance(data, dict):
+                    continue
+                raw_ts = polled_at or data.get("snapshot_at")
+                if raw_ts is None:
+                    continue
+                ts_utc = parse_utc_ts(raw_ts)
+                # Priority 11 ensures heatmap at identical _polled_at hydrates surface before gex guard.
+                self._rest_events.append(
+                    (
+                        ts_utc,
+                        11,
+                        "dealer_gex",
+                        str(tk).strip().upper(),
+                        {"_polled_at": polled_at, "ticker": tk, "data": data},
+                    )
+                )
+
+        cs_g = self._globs.get("rest_chain_snapshot")
+        if cs_g:
+            rows = con.execute(
+                f"SELECT ticker, _polled_at, expiration, data FROM read_parquet(?) WHERE ticker IN ({ph})",
+                [cs_g, *tk_list],
+            ).fetchall()
+            for tk, polled_at, exp, data in rows:
+                if not isinstance(data, dict):
+                    continue
+                raw_ts = (
+                    polled_at
+                    or data.get("quote_as_of")
+                    or data.get("snapshot_at")
+                    or data.get("as_of")
+                )
+                if raw_ts is None:
+                    continue
+                ts_utc = parse_utc_ts(raw_ts)
+                self._rest_events.append(
+                    (
+                        ts_utc,
+                        9,
+                        "chain_snapshot",
+                        str(tk).strip().upper(),
+                        {"_polled_at": polled_at, "ticker": tk, "expiration": exp, "data": data},
+                    )
+                )
+
+        cg_g = self._globs.get("rest_chain_greeks")
+        if cg_g:
+            rows = con.execute(
+                f'SELECT ticker, _polled_at, expiration, model, "order", data FROM read_parquet(?) WHERE ticker IN ({ph})',
+                [cg_g, *tk_list],
+            ).fetchall()
+            for tk, polled_at, exp, model, order, data in rows:
+                if not isinstance(data, dict):
+                    continue
+                raw_ts = polled_at or data.get("as_of")
+                if raw_ts is None:
+                    continue
+                ts_utc = parse_utc_ts(raw_ts)
+                self._rest_events.append(
+                    (
+                        ts_utc,
+                        9,
+                        "chain_greeks",
+                        str(tk).strip().upper(),
+                        {
+                            "_polled_at": polled_at,
+                            "ticker": tk,
+                            "expiration": exp,
+                            "model": model,
+                            "order": order,
+                            "data": data,
+                        },
+                    )
+                )
+
+        dp_g = self._globs.get("rest_darkpool_levels")
+        if dp_g:
+            rows = con.execute(
+                f"SELECT ticker, _polled_at, data FROM read_parquet(?) WHERE ticker IN ({ph})",
+                [dp_g, *tk_list],
+            ).fetchall()
+            for tk, polled_at, data in rows:
+                if not isinstance(data, dict):
+                    continue
+                raw_ts = polled_at or data.get("as_of")
+                if raw_ts is None:
+                    continue
+                ts_utc = parse_utc_ts(raw_ts)
+                self._rest_events.append(
+                    (
+                        ts_utc,
+                        12,
+                        "darkpool_levels",
+                        str(tk).strip().upper(),
+                        {"_polled_at": polled_at, "ticker": tk, "data": data},
+                    )
+                )
+
+        self._rest_events.sort(key=lambda item: (item[0], item[1]))
+        if self._rest_events:
+            max_rest = self._rest_events[-1][0]
+            if self.last_event_ts is None or max_rest > self.last_event_ts:
+                self.last_event_ts = max_rest
+
+    def _seed_pending_warmup(self, target_utc: datetime) -> None:
+        for tk, bars in self._warmup_bars.items():
+            idx = self._warmup_idx.get(tk, 0)
+            if idx >= len(bars):
+                continue
+            end = idx
+            while end < len(bars) and bars[end].bar_start_utc <= target_utc:
+                end += 1
+            if end > idx:
+                self.engine.seed_bars_1m(tk, bars[idx:end])
+                self._warmup_idx[tk] = end
+
+    def _iter_chunk_rest(self, chunk_end: datetime) -> Any:
+        while self._rest_idx < len(self._rest_events) and self._rest_events[self._rest_idx][0] <= chunk_end:
+            ts_utc, prio, channel, ticker, payload = self._rest_events[self._rest_idx]
+            self._rest_idx += 1
+            yield (ts_utc, prio, ticker, channel, payload)
+
+    def _iter_chunk_index(
+        self, con: duckdb.DuckDBPyConnection, lo_utc: datetime | None, hi_utc: datetime
+    ) -> Any:
+        idx_g = self._globs.get("ws_index_price")
+        if not idx_g or not self.tickers:
+            return
+        ph = self._ticker_placeholders()
+        hi_naive = _to_naive_utc(hi_utc)
+        if lo_utc is None:
+            sql = f"SELECT ticker, as_of, index_points FROM read_parquet(?) WHERE ticker IN ({ph}) AND as_of <= ? ORDER BY as_of ASC"
+            params: list[Any] = [idx_g, *self.tickers, hi_naive]
+        else:
+            sql = f"SELECT ticker, as_of, index_points FROM read_parquet(?) WHERE ticker IN ({ph}) AND as_of > ? AND as_of <= ? ORDER BY as_of ASC"
+            params = [idx_g, *self.tickers, _to_naive_utc(lo_utc), hi_naive]
+
+        for tk, as_of, px in con.execute(sql, params).fetchall():
+            if as_of is None or px is None:
+                continue
+            ts_utc = _duck_ts_to_utc(as_of)
+            norm_tk = tk if tk.isupper() else tk.strip().upper()
+            yield (ts_utc, 1, norm_tk, float(px))
+
+    def _iter_chunk_trades(
+        self, con: duckdb.DuckDBPyConnection, lo_utc: datetime | None, hi_utc: datetime
+    ) -> Any:
+        tr_g = self._globs.get("ws_stock_trades")
+        if not tr_g or not self.tickers:
+            return
+        ph = self._ticker_placeholders()
+        hi_naive = _to_naive_utc(hi_utc)
+        if lo_utc is None:
+            sql = f"SELECT ticker, reported_at, price_usd, size FROM read_parquet(?) WHERE ticker IN ({ph}) AND reported_at <= ? ORDER BY reported_at ASC"
+            params: list[Any] = [tr_g, *self.tickers, hi_naive]
+        else:
+            sql = f"SELECT ticker, reported_at, price_usd, size FROM read_parquet(?) WHERE ticker IN ({ph}) AND reported_at > ? AND reported_at <= ? ORDER BY reported_at ASC"
+            params = [tr_g, *self.tickers, _to_naive_utc(lo_utc), hi_naive]
+
+        for tk, rep_at, px, sz in con.execute(sql, params).fetchall():
+            if rep_at is None or px is None:
+                continue
+            ts_utc = _duck_ts_to_utc(rep_at)
+            norm_tk = tk if tk.isupper() else tk.strip().upper()
+            yield (ts_utc, 2, norm_tk, float(px), int(sz or 0))
+
+    def _iter_chunk_flow(
+        self, con: duckdb.DuckDBPyConnection, lo_utc: datetime | None, hi_utc: datetime
+    ) -> Any:
+        fl_g = self._globs.get("ws_flow")
+        if not fl_g:
+            return
+        hi_naive = _to_naive_utc(hi_utc)
+        ts_expr = "COALESCE(occurred_at, bucket_end_at, bucket_start_at, _received_at)"
+        cols = (
+            'aggregate_id, kind, occurred_at, bucket_end_at, bucket_start_at, ticker, '
+            'contract_symbol, expiration, "right", side, premium_usd, contracts, '
+            'avg_fill_usd, underlying_price_usd, min_strike_usd, max_strike_usd, '
+            'min_dte, has_sweep, volume_greater_than_oi, leg_count'
+        )
+        rel_filter = (
+            "(COALESCE(min_dte = 0, FALSE) OR COALESCE(kind, 'order') = 'package' "
+            "OR COALESCE(premium_usd, 0) >= 25000 "
+            "OR (COALESCE(has_sweep, FALSE) AND COALESCE(premium_usd, 0) >= 10000))"
+        )
+        if lo_utc is None:
+            sql = (
+                f"SELECT {cols}, {ts_expr} AS _ev_ts FROM read_parquet(?) "
+                f"WHERE ticker = 'SPX' AND {rel_filter} AND {ts_expr} <= ? ORDER BY _ev_ts ASC"
+            )
+            params: list[Any] = [fl_g, hi_naive]
+        else:
+            sql = (
+                f"SELECT {cols}, {ts_expr} AS _ev_ts FROM read_parquet(?) "
+                f"WHERE ticker = 'SPX' AND {rel_filter} AND {ts_expr} > ? AND {ts_expr} <= ? ORDER BY _ev_ts ASC"
+            )
+            params = [fl_g, _to_naive_utc(lo_utc), hi_naive]
+
+        for row in con.execute(sql, params).fetchall():
+            ev_raw = row[20]
+            if ev_raw is None:
+                continue
+            ts_utc = _duck_ts_to_utc(ev_raw)
+            occ_ts = _duck_ts_to_utc(row[2]) if row[2] is not None else ts_utc
+            payload = {
+                "aggregate_id": row[0],
+                "kind": row[1],
+                "occurred_at": occ_ts,
+                "bucket_end_at": row[3],
+                "bucket_start_at": row[4],
+                "ticker": row[5] or "SPX",
+                "contract_symbol": row[6],
+                "expiration": row[7],
+                "right": row[8],
+                "side": row[9],
+                "premium_usd": row[10],
+                "contracts": row[11],
+                "avg_fill_usd": row[12],
+                "underlying_price_usd": row[13],
+                "min_strike_usd": row[14],
+                "max_strike_usd": row[15],
+                "min_dte": row[16],
+                "has_sweep": row[17],
+                "volume_greater_than_oi": row[18],
+                "leg_count": row[19],
+            }
+            yield (ts_utc, 3, "SPX", "flow", payload)
+
+    def _step_until_collect_signals(
+        self, target_ts_utc: datetime
+    ) -> tuple[int, list[SignalEvent]]:
+        with self._duck_lock:
+            if not self._loaded:
+                self.load()
+            con = self._require_con()
+            target_utc = parse_utc_ts(target_ts_utc)
+
+            self._seed_pending_warmup(target_utc)
+            if self.cursor_ts is not None and target_utc <= self.cursor_ts:
+                return 0, []
+
+            count = 0
+            signals: list[SignalEvent] = []
+            lo_utc = self.cursor_ts
+            chunk_delta = timedelta(minutes=self._chunk_minutes)
+
+            # Anchor initial chunk start near first available REST/WS timestamp when starting fresh
+            if lo_utc is None:
+                starts: list[datetime] = []
+                if self.first_ws_ts is not None:
+                    starts.append(self.first_ws_ts)
+                if self._rest_events:
+                    starts.append(self._rest_events[0][0])
+                anchor = min(starts) if starts else target_utc
+                win_end = min(target_utc, anchor + chunk_delta)
+            else:
+                win_end = min(target_utc, lo_utc + chunk_delta)
+
+            while True:
+                merged = heapq.merge(
+                    self._iter_chunk_rest(win_end),
+                    self._iter_chunk_index(con, lo_utc, win_end),
+                    self._iter_chunk_trades(con, lo_utc, win_end),
+                    self._iter_chunk_flow(con, lo_utc, win_end),
+                    key=lambda item: (item[0], item[1]),
+                )
+                batch = list(merged)
+                if batch:
+                    count += len(batch)
+                    sigs = self.engine.apply_replay_batch(batch)
+                    if sigs:
+                        signals.extend(sigs)
+
+                lo_utc = win_end
+                self.cursor_ts = win_end
+                if win_end >= target_utc:
+                    break
+                win_end = min(target_utc, win_end + chunk_delta)
+
+            self.events_processed += count
+            return count, signals
+
+    def step_until(self, target_ts_utc: datetime) -> int:
+        """Advance replay deterministically up to `target_ts_utc` and return processed event count."""
+        count, _ = self._step_until_collect_signals(target_ts_utc)
+        return count
+
+    def seek_et(self, hhmm: str) -> int:
+        """Reset CoreEngine and fast-forward replay cleanly to `HH:MM` (or `HH:MM:SS`) ET."""
+        with self._duck_lock:
+            if not self._loaded:
+                self.load()
+            raw = hhmm.strip()
+            fmt = "%Y-%m-%d %H:%M:%S" if len(raw.split(":")) == 3 else "%Y-%m-%d %H:%M"
+            dt_et = datetime.strptime(f"{self.session_date} {raw}", fmt).replace(tzinfo=ET_ZONE)
+            target_utc = dt_et.astimezone(timezone.utc)
+
+            self.engine.reset()
+            self._reset_cursors()
+            return self.step_until(target_utc)
+
+    async def run(
+        self,
+        stop_event: asyncio.Event,
+        speed_ref: Any = 10.0,
+        paused_event: asyncio.Event | None = None,
+        on_update: Callable[[list[SignalEvent]], Any] | None = None,
+    ) -> None:
+        """Run asynchronous speed-controlled replay until stop_event is set."""
+        if not self._loaded:
+            await asyncio.to_thread(self.load)
+
+        if self.cursor_ts is None:
+            starts: list[datetime] = []
+            if self.first_ws_ts is not None:
+                starts.append(self.first_ws_ts - timedelta(microseconds=1))
+            if self._rest_events:
+                starts.append(self._rest_events[0][0] - timedelta(microseconds=1))
+            if starts:
+                init_ts = min(starts)
+                await asyncio.to_thread(self._step_until_collect_signals, init_ts)
+                await _invoke_callback(on_update, [])
+
+        tick_sec = 0.25
+        while not stop_event.is_set():
+            if paused_event is not None and paused_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            if self.last_event_ts is not None and self.cursor_ts is not None and self.cursor_ts >= self.last_event_ts:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            speed = _read_speed(speed_ref)
+            base_ts = self.cursor_ts or self.first_ws_ts or datetime.now(timezone.utc)
+            next_ts = base_ts + timedelta(seconds=tick_sec * speed)
+            if self.last_event_ts is not None and next_ts > self.last_event_ts:
+                next_ts = self.last_event_ts
+
+            t0 = asyncio.get_running_loop().time()
+            count, sigs = await asyncio.to_thread(self._step_until_collect_signals, next_ts)
+            if count > 0 or sigs:
+                await _invoke_callback(on_update, sigs)
+
+            elapsed = asyncio.get_running_loop().time() - t0
+            sleep_for = max(0.01, tick_sec - elapsed)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=sleep_for)
+            except asyncio.TimeoutError:
+                pass
