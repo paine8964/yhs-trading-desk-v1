@@ -124,9 +124,12 @@ export class EventLogComponent {
       const qBadge = document.createElement("span");
       qBadge.className = `diag-badge ${quality.is_complete_rth ? "ok" : "warn"}`;
       qBadge.textContent = quality.is_complete_rth ? "RTH 完整" : "部分/断线";
-      const gap = Number.isFinite(Number(quality.max_gap_sec))
-        ? `${Number(quality.max_gap_sec).toFixed(0)}s`
-        : "--";
+      const rawGap = quality.max_gap_sec;
+      const gapNum =
+        rawGap !== null && rawGap !== undefined && typeof rawGap !== "boolean" && rawGap !== ""
+          ? Number(rawGap)
+          : NaN;
+      const gap = Number.isFinite(gapNum) ? `${gapNum.toFixed(0)}s` : "--";
       qBadge.title = `覆盖 ${quality.coverage_start_et || "--"}~${quality.coverage_end_et || "--"} | 最大断档 ${gap} | GEX ${quality.gex_snapshot_count} | 1m ${quality.bars_1m_count}`;
       this._diagEl.appendChild(qBadge);
 

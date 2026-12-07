@@ -52,6 +52,17 @@ function formatEtClockFromIso(isoOrMs) {
   return `${_etClockFmt.format(d)} ET`;
 }
 
+function toFiniteNum(val) {
+  if (val === null || val === undefined || typeof val === "boolean" || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toFinitePos(val) {
+  const n = toFiniteNum(val);
+  return n !== null && n > 0 ? n : null;
+}
+
 function fmtPx(val, ticker = "SPX") {
   if (!Number.isFinite(val)) return "--";
   return val >= 1000 || ticker === "SPX" ? val.toFixed(2) : val.toFixed(2);
@@ -307,7 +318,7 @@ class WarRoomApp {
         borderColor: "#1d2636",
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 10,
+        rightOffset: 16,
         tickMarkFormatter: (t) => formatEtHm(t),
       },
     };
@@ -358,7 +369,7 @@ class WarRoomApp {
         visible: true,
         borderColor: "#1d2636",
         minimumWidth: 78,
-        scaleMargins: { top: 0.14, bottom: 0.12 },
+        scaleMargins: { top: 0.18, bottom: 0.2 },
       },
     });
 
@@ -514,6 +525,7 @@ class WarRoomApp {
         flow_vwap: this.layers.isEnabled("flow_vwap"),
         cp_c_net: this.layers.isEnabled("cp_c_net"),
         cp_p_net: this.layers.isEnabled("cp_p_net"),
+        right_bars: this.layers.isEnabled("right_bars"),
       });
     }
 
@@ -888,15 +900,15 @@ class WarRoomApp {
 
     this.latestState = state;
 
-    // 1. Anchor skew-free candle countdown
+    // 1. Anchor skew-free candle countdown (null/<=0 epochs must yield null, never 0!)
     const pb = state.playback || {};
     this.countdownAnchor = {
-      serverClockEpochMs: Number.isFinite(Number(state.clock_epoch_ms)) ? Number(state.clock_epoch_ms) : null,
-      barEndEpochMs: Number.isFinite(Number(state.bar_end_epoch_ms)) ? Number(state.bar_end_epoch_ms) : null,
+      serverClockEpochMs: toFinitePos(state.clock_epoch_ms),
+      barEndEpochMs: toFinitePos(state.bar_end_epoch_ms),
       anchorPerfMs: performance.now(),
       paused: Boolean(pb.paused),
       mode: pb.mode || "replay",
-      speed: Number(pb.speed) || 1,
+      speed: toFinitePos(pb.speed) ?? 1,
     };
 
     // 2. Topbar playback & spot/regime UI
@@ -955,13 +967,13 @@ class WarRoomApp {
   }
 
   _updateTopBar(state) {
-    const spot = Number(state.spot);
-    this.el.topSpotPrice.textContent = Number.isFinite(spot) ? fmtPx(spot, state.ticker) : "--";
+    const spot = toFinitePos(state.spot);
+    this.el.topSpotPrice.textContent = spot !== null ? fmtPx(spot, state.ticker) : "--";
 
     const gex = state.overlays?.gex_walls || {};
-    const flip = Number(gex.gamma_flip);
+    const flip = toFinitePos(gex.gamma_flip);
     const regimeEl = this.el.topRegimePill;
-    if (Number.isFinite(spot) && Number.isFinite(flip) && flip > 0) {
+    if (spot !== null && flip !== null) {
       if (spot >= flip) {
         regimeEl.className = "regime-pill pos";
         regimeEl.textContent = "+γ 正Gamma";
@@ -970,8 +982,8 @@ class WarRoomApp {
         regimeEl.textContent = "-γ 负Gamma";
       }
     } else {
-      const totalGex = Number(gex.total_gex_usd);
-      if (Number.isFinite(totalGex) && totalGex !== 0) {
+      const totalGex = toFiniteNum(gex.total_gex_usd);
+      if (totalGex !== null && totalGex !== 0) {
         regimeEl.className = `regime-pill ${totalGex > 0 ? "pos" : "neg"}`;
         regimeEl.textContent = totalGex > 0 ? "+γ 正Gamma" : "-γ 负Gamma";
       } else {
@@ -1033,13 +1045,13 @@ class WarRoomApp {
     }
 
     const latestCp = state.overlays?.cp_net_flow?.latest || {};
-    const netBias = Number(latestCp.net_bias);
-    const barNet = Number(latestCp.bar_net);
+    const netBias = toFiniteNum(latestCp.net_bias);
+    const barNet = toFiniteNum(latestCp.bar_net);
 
-    this.el.biasCurVal.textContent = Number.isFinite(netBias) ? formatCompactUsd(netBias, true) : "--";
-    this.el.biasCurVal.style.color = netBias >= 0 ? "#10b981" : "#f43f5e";
-    this.el.biasBarVal.textContent = Number.isFinite(barNet) ? formatCompactUsd(barNet, true) : "--";
-    this.el.biasBarVal.style.color = barNet >= 0 ? "#10b981" : "#f43f5e";
+    this.el.biasCurVal.textContent = netBias !== null ? formatCompactUsd(netBias, true) : "--";
+    this.el.biasCurVal.style.color = netBias === null ? "#94a3b8" : netBias >= 0 ? "#10b981" : "#f43f5e";
+    this.el.biasBarVal.textContent = barNet !== null ? formatCompactUsd(barNet, true) : "--";
+    this.el.biasBarVal.style.color = barNet === null ? "#94a3b8" : barNet >= 0 ? "#10b981" : "#f43f5e";
     this.el.biasPeakVal.textContent = peak !== null ? formatCompactUsd(peak, true) : "--";
     this.el.biasTroughVal.textContent = trough !== null ? formatCompactUsd(trough, true) : "--";
 
@@ -1089,40 +1101,42 @@ class WarRoomApp {
     }
 
     const emLatest = state.overlays?.em_bands?.latest || null;
-    const iv = Number(emLatest?.atm_iv);
-    this.el.hudIv.textContent = Number.isFinite(iv) && iv > 0 ? `IV ${(iv * 100).toFixed(1)}%` : "IV --";
+    const iv = toFinitePos(emLatest?.atm_iv);
+    this.el.hudIv.textContent = iv !== null ? `IV ${(iv * 100).toFixed(1)}%` : "IV --";
 
     const wallsRepaired = Boolean(state.overlays?.gex_walls?.walls_repaired);
     this.el.hudWallsRepaired.classList.toggle("hidden", !wallsRepaired);
 
     const cpLatest = state.overlays?.cp_net_flow?.latest || {};
-    const cNet = Number(cpLatest.c_net);
-    const pNet = Number(cpLatest.p_net);
-    const diff = Number(cpLatest.diff);
-    const netBias = Number(cpLatest.net_bias);
+    const cNet = toFiniteNum(cpLatest.c_net);
+    const pNet = toFiniteNum(cpLatest.p_net);
+    const diff = toFiniteNum(cpLatest.diff);
+    const netBias = toFiniteNum(cpLatest.net_bias);
 
-    this.el.hudCNet.textContent = state.ticker === "SPX" && Number.isFinite(cNet) ? formatCompactUsd(cNet, true) : "--";
-    this.el.hudPNet.textContent = state.ticker === "SPX" && Number.isFinite(pNet) ? formatCompactUsd(pNet, true) : "--";
-    this.el.hudCpDiff.textContent = state.ticker === "SPX" && Number.isFinite(diff) ? formatCompactUsd(diff, true) : "--";
-    this.el.hudNetBias.textContent = state.ticker === "SPX" && Number.isFinite(netBias) ? formatCompactUsd(netBias, true) : "--";
+    this.el.hudCNet.textContent = state.ticker === "SPX" && cNet !== null ? formatCompactUsd(cNet, true) : "--";
+    this.el.hudPNet.textContent = state.ticker === "SPX" && pNet !== null ? formatCompactUsd(pNet, true) : "--";
+    this.el.hudCpDiff.textContent = state.ticker === "SPX" && diff !== null ? formatCompactUsd(diff, true) : "--";
+    this.el.hudNetBias.textContent = state.ticker === "SPX" && netBias !== null ? formatCompactUsd(netBias, true) : "--";
 
-    if (emLatest && Number.isFinite(Number(emLatest.cone_down)) && Number.isFinite(Number(emLatest.cone_up))) {
-      this.el.hudEmBounds.textContent = `${Number(emLatest.cone_down).toFixed(1)} ~ ${Number(emLatest.cone_up).toFixed(1)}`;
+    const coneDown = toFinitePos(emLatest?.cone_down);
+    const coneUp = toFinitePos(emLatest?.cone_up);
+    if (coneDown !== null && coneUp !== null) {
+      this.el.hudEmBounds.textContent = `${coneDown.toFixed(1)} ~ ${coneUp.toFixed(1)}`;
     } else {
       this.el.hudEmBounds.textContent = "--";
     }
 
-    const vwapVal = Number(
+    const vwapVal = toFinitePos(
       (state.ticker === "SPX" ? state.overlays?.vwap?.latest_spx_vwap : state.overlays?.vwap?.latest_native_vwap) ??
         state.overlays?.vwap?.latest_vwap
     );
-    this.el.hudVwap.textContent = Number.isFinite(vwapVal) && vwapVal > 0 ? vwapVal.toFixed(2) : "--";
+    this.el.hudVwap.textContent = vwapVal !== null ? vwapVal.toFixed(2) : "--";
 
     const dpLevels = state.overlays?.darkpool_levels?.levels || [];
     if (dpLevels.length > 0) {
       const top = dpLevels[0];
-      const dpPx = Number(top.mapped_price_usd ?? top.price_usd);
-      this.el.hudDpTop.textContent = Number.isFinite(dpPx) ? dpPx.toFixed(1) : "--";
+      const dpPx = toFinitePos(top.mapped_price_usd ?? top.price_usd);
+      this.el.hudDpTop.textContent = dpPx !== null ? dpPx.toFixed(1) : "--";
     } else {
       this.el.hudDpTop.textContent = "--";
     }

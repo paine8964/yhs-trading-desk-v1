@@ -28,8 +28,21 @@ export function sanitizeTimeSeries(points, valueKey = "value") {
   const byTime = new Map();
   for (const pt of points) {
     if (!pt || typeof pt !== "object") continue;
-    const t = Math.trunc(Number(pt.time));
-    const v = Number(pt[valueKey]);
+    const rawT = pt.time;
+    const rawV = pt[valueKey];
+    if (
+      rawT === null ||
+      rawT === undefined ||
+      typeof rawT === "boolean" ||
+      rawV === null ||
+      rawV === undefined ||
+      typeof rawV === "boolean" ||
+      rawV === ""
+    ) {
+      continue;
+    }
+    const t = Math.trunc(Number(rawT));
+    const v = Number(rawV);
     if (!Number.isFinite(t) || t <= 0 || !Number.isFinite(v)) continue;
     byTime.set(t, v);
   }
@@ -98,7 +111,7 @@ class BandsEndLabelsRenderer {
   }
 
   draw(target) {
-    const { chart, candleSeries, items } = this._p._state;
+    const { chart, candleSeries, items, rightBarsEnabled } = this._p._state;
     if (!chart || !candleSeries || !Array.isArray(items) || items.length === 0) {
       return;
     }
@@ -110,34 +123,48 @@ class BandsEndLabelsRenderer {
 
       const timeScale = chart.timeScale();
       const placedYs = [];
+      const maxBarWidth = Math.min(104, Math.max(48, w * 0.11));
+      // Keep curve end labels strictly left of Band 2 (GEX/countdown pills) and Band 3/4 (right_bars)
+      const rightReserve = rightBarsEnabled ? maxBarWidth + 158 : 96;
+      const maxRightEdge = Math.max(115, w - rightReserve);
 
       ctx.save();
-      ctx.font = "700 10px 'JetBrains Mono', 'SF Mono', Menlo, monospace";
+      ctx.font = "700 9.5px 'JetBrains Mono', 'SF Mono', Menlo, monospace";
       ctx.textBaseline = "middle";
       ctx.textAlign = "left";
 
       for (const item of items) {
         if (!item || !item.series || !Number.isFinite(item.time) || !Number.isFinite(item.value)) continue;
         const y = item.series.priceToCoordinate(item.value);
-        if (y === null || !Number.isFinite(y) || y < 12 || y > h - 12) continue;
+        if (y === null || !Number.isFinite(y) || y < 16 || y > h - 14) continue;
 
+        const tw = ctx.measureText(item.label).width;
         let x = timeScale.timeToCoordinate(item.time);
         if (x === null || !Number.isFinite(x)) {
-          x = w - 92;
+          x = maxRightEdge - tw - 12;
         }
-        const drawX = Math.min(w - 86, Math.max(8, x + 6));
+        let drawX = x + 6;
+        if (drawX + tw + 6 > maxRightEdge) {
+          drawX = Math.max(8, Math.min(x - tw - 10, maxRightEdge - tw - 6));
+        }
 
-        // Nudge slightly if two end labels sit on the exact same vertical row
-        let drawY = y;
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          if (!placedYs.some((py) => Math.abs(py - drawY) < 14)) break;
-          drawY += 13;
+        // Bidirectional vertical nudge avoiding HUD zone (< 68px) and sibling labels
+        const minLabelY = 68;
+        const maxLabelY = Math.max(minLabelY, h - 14);
+        let drawY = Math.max(minLabelY, Math.min(maxLabelY, Math.round(y)));
+        const offsets = [0, 16, -16, 32, -32, 48, -48];
+        for (const off of offsets) {
+          const cand = Math.round(y + off);
+          if (cand < minLabelY || cand > maxLabelY) continue;
+          if (!placedYs.some((py) => Math.abs(py - cand) < 16)) {
+            drawY = cand;
+            break;
+          }
         }
-        if (drawY > h - 10) continue;
+        if (placedYs.some((py) => Math.abs(py - drawY) < 15)) continue;
         placedYs.push(drawY);
 
-        ctx.fillStyle = "rgba(11, 14, 20, 0.85)";
-        const tw = ctx.measureText(item.label).width;
+        ctx.fillStyle = "rgba(11, 14, 20, 0.88)";
         ctx.fillRect(drawX - 3, drawY - 7, tw + 6, 14);
         ctx.fillStyle = item.color;
         ctx.fillText(item.label, drawX, drawY + 0.5);
@@ -163,7 +190,7 @@ class BandsEndLabelsPrimitive {
   constructor() {
     this._requestUpdate = null;
     this._paneView = new BandsEndLabelsPaneView(this);
-    this._state = { chart: null, candleSeries: null, items: [] };
+    this._state = { chart: null, candleSeries: null, items: [], rightBarsEnabled: true };
   }
   attached({ requestUpdate }) {
     this._requestUpdate = requestUpdate || null;
@@ -175,8 +202,8 @@ class BandsEndLabelsPrimitive {
   paneViews() {
     return this._state.items.length > 0 ? [this._paneView] : [];
   }
-  setItems(chart, candleSeries, items) {
-    this._state = { chart, candleSeries, items };
+  setItems(chart, candleSeries, items, rightBarsEnabled = true) {
+    this._state = { chart, candleSeries, items, rightBarsEnabled: Boolean(rightBarsEnabled) };
     if (this._requestUpdate) this._requestUpdate();
   }
 }
@@ -288,6 +315,7 @@ export class BandsVwapManager {
       flow_vwap: false,
       cp_c_net: true,
       cp_p_net: true,
+      right_bars: true,
     };
   }
 
@@ -386,6 +414,11 @@ export class BandsVwapManager {
       const last = pts.flowVwapPts[pts.flowVwapPts.length - 1];
       items.push({ series: this.flowVwapSeries, time: last.time, value: last.value, label: `F-VWAP ${last.value.toFixed(1)}`, color: "#fb923c" });
     }
-    this.endLabelsPrimitive.setItems(this.chart, this.candleSeries, items);
+    this.endLabelsPrimitive.setItems(
+      this.chart,
+      this.candleSeries,
+      items,
+      Boolean(f.right_bars)
+    );
   }
 }

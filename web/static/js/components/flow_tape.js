@@ -21,6 +21,17 @@ function formatEtTime(iso) {
   return _etTimeFmt.format(d);
 }
 
+function toFiniteNum(val) {
+  if (val === null || val === undefined || typeof val === "boolean" || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toFinitePos(val) {
+  const n = toFiniteNum(val);
+  return n !== null && n > 0 ? n : null;
+}
+
 function fmtUsd(v) {
   if (!Number.isFinite(v)) return "--";
   if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
@@ -62,14 +73,24 @@ export class FlowTapeComponent {
     this.container.textContent = "";
 
     const header = document.createElement("div");
-    header.className = "panel-header";
+    header.className = "panel-header tape-header";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "tape-title-row";
 
     const title = document.createElement("span");
     title.className = "panel-title";
     title.textContent = "实时大单流";
 
+    this._countBadge = document.createElement("span");
+    this._countBadge.className = "clock-pill num";
+    this._countBadge.textContent = "0 笔";
+
+    titleRow.appendChild(title);
+    titleRow.appendChild(this._countBadge);
+
     const tabs = document.createElement("div");
-    tabs.className = "panel-tabs";
+    tabs.className = "panel-tabs tape-tabs";
 
     for (const t of FILTER_TABS) {
       const btn = document.createElement("button");
@@ -87,7 +108,7 @@ export class FlowTapeComponent {
       tabs.appendChild(btn);
     }
 
-    header.appendChild(title);
+    header.appendChild(titleRow);
     header.appendChild(tabs);
 
     this._bodyEl = document.createElement("div");
@@ -108,7 +129,7 @@ export class FlowTapeComponent {
       case "sweep":
         return whales.filter((w) => Boolean(w.has_sweep));
       case "large50k":
-        return whales.filter((w) => Number(w.premium_usd) >= 50000);
+        return whales.filter((w) => (toFiniteNum(w.premium_usd) ?? 0) >= 50000);
       case "0dte":
         return whales.filter((w) => w.min_dte === 0);
       case "package":
@@ -138,6 +159,9 @@ export class FlowTapeComponent {
     }
 
     const filtered = this._filterWhales(state.whales || []);
+    if (this._countBadge) {
+      this._countBadge.textContent = `${filtered.length} 笔`;
+    }
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
@@ -157,14 +181,23 @@ export class FlowTapeComponent {
       const contractEl = document.createElement("span");
       const right = String(w.right || "").toUpperCase();
       contractEl.className = `tape-contract ${right === "C" ? "call" : right === "P" ? "put" : ""}`;
-      const strikeTxt = Number.isFinite(Number(w.strike_usd))
-        ? `${Math.round(Number(w.strike_usd))}${right || ""}`
-        : w.contract_symbol || w.ticker || "PKG";
-      const dteTxt = w.min_dte !== null && w.min_dte !== undefined ? `${w.min_dte}D` : "--";
+      const strikeNum =
+        w.strike_usd !== null &&
+        w.strike_usd !== undefined &&
+        typeof w.strike_usd !== "boolean" &&
+        w.strike_usd !== ""
+          ? Number(w.strike_usd)
+          : NaN;
+      const strikeTxt =
+        Number.isFinite(strikeNum) && strikeNum > 0
+          ? `${Math.round(strikeNum)}${right || ""}`
+          : w.contract_symbol || w.ticker || "PKG";
+      const dteNum = toFiniteNum(w.min_dte);
+      const dteTxt = dteNum !== null ? `${dteNum}D` : "--";
       contractEl.textContent = `${strikeTxt} · ${dteTxt}`;
 
       const premEl = document.createElement("span");
-      const premVal = Number(w.premium_usd) || 0;
+      const premVal = toFiniteNum(w.premium_usd) ?? 0;
       premEl.className = `tape-prem${premVal >= 100000 ? " whale-big" : ""}`;
       premEl.textContent = fmtUsd(premVal);
 
@@ -205,9 +238,9 @@ export class FlowTapeComponent {
       const metaRight = document.createElement("span");
       metaRight.style.color = "#94a3b8";
       metaRight.style.fontSize = "10px";
-      const qty = Number(w.contracts) || 0;
-      const fill = Number(w.avg_fill_usd);
-      const fillTxt = Number.isFinite(fill) && fill > 0 ? ` @${fill.toFixed(2)}` : "";
+      const qty = toFiniteNum(w.contracts) ?? 0;
+      const fill = toFinitePos(w.avg_fill_usd);
+      const fillTxt = fill !== null ? ` @${fill.toFixed(2)}` : "";
       metaRight.textContent = `${qty}x${fillTxt} · ${formatEtTime(w.occurred_at_utc)}`;
 
       bot.appendChild(badges);

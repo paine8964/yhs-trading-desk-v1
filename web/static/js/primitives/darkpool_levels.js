@@ -56,8 +56,16 @@ class DarkPoolLevelsRenderer {
       ctx.font = "600 10px 'JetBrains Mono', 'SF Mono', Menlo, monospace";
 
       for (const lvl of levels) {
-        const px = Number(lvl?.mapped_price_usd ?? lvl?.price_usd);
-        const offVol = Number(lvl?.off_volume);
+        const rawPx = lvl?.mapped_price_usd ?? lvl?.price_usd;
+        const px =
+          rawPx !== null && rawPx !== undefined && typeof rawPx !== "boolean" && rawPx !== ""
+            ? Number(rawPx)
+            : NaN;
+        const rawVol = lvl?.off_volume;
+        const offVol =
+          rawVol !== null && rawVol !== undefined && typeof rawVol !== "boolean" && rawVol !== ""
+            ? Number(rawVol)
+            : NaN;
         if (!Number.isFinite(px) || px <= 0) continue;
 
         const y = series.priceToCoordinate(px);

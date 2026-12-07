@@ -6,9 +6,35 @@
  *  - candle_countdown (skew-free live bar countdown pill)
  */
 
+function toFiniteNum(val) {
+  if (val === null || val === undefined || typeof val === "boolean" || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toFinitePos(val) {
+  const n = toFiniteNum(val);
+  return n !== null && n > 0 ? n : null;
+}
+
 function fmtStrike(val) {
   if (!Number.isFinite(val)) return "--";
   return Math.abs(val - Math.round(val)) < 1e-4 ? String(Math.round(val)) : val.toFixed(1);
+}
+
+function resolvePillY(targetY, placedYs, minY, maxY, minGap = 18) {
+  const offsets = [0, 18, -18, 36, -36, 54, -54, 72, -72];
+  for (const off of offsets) {
+    const cand = Math.round(targetY + off);
+    if (cand < minY || cand > maxY) continue;
+    if (!placedYs.some((py) => Math.abs(py - cand) < minGap)) {
+      placedYs.push(cand);
+      return cand;
+    }
+  }
+  const fallback = Math.max(minY, Math.min(maxY, Math.round(targetY)));
+  placedYs.push(fallback);
+  return fallback;
 }
 
 export function formatCompactUsdShort(val, signed = true) {
@@ -118,89 +144,39 @@ class GexProfileRenderer {
       const h = mediaSize.height;
       if (w <= 0 || h <= 0) return;
 
-      const labelRightEdge = showRightBars ? Math.max(120, w - 144) : w - 10;
+      const maxBarWidth = Math.min(104, Math.max(48, w * 0.11));
+      const labelRightEdge = showRightBars ? Math.max(115, w - maxBarWidth - 72) : w - 10;
+      const placedPillYs = [];
+      const minPillY = 34;
+      const maxPillY = Math.max(minPillY, h - 14);
 
-      // 1) GEX Walls (CW / PW diamond-dotted lines)
-      if (showWalls && gexWalls) {
-        const cw = Number(gexWalls.call_wall);
-        const pw = Number(gexWalls.put_wall);
-        const repaired = Boolean(gexWalls.walls_repaired);
-        const king = Number(gexWalls.king_strike);
-        const kingCoversCw =
-          showKingFlip && Number.isFinite(king) && Number.isFinite(cw) && Math.abs(king - cw) < 1e-4;
-
-        if (Number.isFinite(cw) && cw > 0 && !kingCoversCw) {
-          const y = series.priceToCoordinate(cw);
-          if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            drawDiamondDottedLine(ctx, y, w, "rgba(34, 211, 238, 0.85)", [6, 5], 50);
-            const tag = repaired ? `CW ${fmtStrike(cw)}*` : `CW ${fmtStrike(cw)}`;
-            drawLabelPill(
-              ctx,
-              tag,
-              labelRightEdge,
-              y,
-              true,
-              "rgba(11, 14, 20, 0.9)",
-              "rgba(34, 211, 238, 0.7)",
-              "#67e8f9"
-            );
-          }
+      const drawLevelPillWithGuide = (tag, yLine, bg, border, fg) => {
+        const pillY = resolvePillY(yLine, placedPillYs, minPillY, maxPillY, 18);
+        if (Math.abs(pillY - yLine) > 2) {
+          ctx.save();
+          ctx.strokeStyle = border;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(labelRightEdge + 2, yLine);
+          ctx.lineTo(labelRightEdge + 2, pillY);
+          ctx.stroke();
+          ctx.restore();
         }
+        drawLabelPill(ctx, tag, labelRightEdge, pillY, true, bg, border, fg);
+      };
 
-        if (Number.isFinite(pw) && pw > 0) {
-          const y = series.priceToCoordinate(pw);
-          if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            drawDiamondDottedLine(ctx, y, w, "rgba(192, 132, 252, 0.88)", [5, 5], 46);
-            const tag = repaired ? `PW ${fmtStrike(pw)}*` : `PW ${fmtStrike(pw)}`;
-            drawLabelPill(
-              ctx,
-              tag,
-              labelRightEdge,
-              y,
-              true,
-              "rgba(11, 14, 20, 0.9)",
-              "rgba(192, 132, 252, 0.72)",
-              "#e9d5ff"
-            );
-          }
-        }
-      }
+      const cw = toFinitePos(gexWalls?.call_wall);
+      const pw = toFinitePos(gexWalls?.put_wall);
+      const king = toFinitePos(gexWalls?.king_strike);
+      const flip = toFinitePos(gexWalls?.gamma_flip);
+      const repaired = Boolean(gexWalls?.walls_repaired);
 
-      // 2) King (Golden Magnet Halo) & Gamma Flip (Amber solid line)
+      // 1) King (Golden Magnet Halo) & Gamma Flip (Amber solid line) — highest pill priority
       if (showKingFlip && gexWalls) {
-        const king = Number(gexWalls.king_strike);
-        const cw = Number(gexWalls.call_wall);
-        const flip = Number(gexWalls.gamma_flip);
-
-        if (Number.isFinite(flip) && flip > 0) {
-          const y = series.priceToCoordinate(flip);
-          if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            ctx.save();
-            ctx.strokeStyle = "#f59e0b";
-            ctx.lineWidth = 1.8;
-            ctx.beginPath();
-            ctx.moveTo(0, y);
-            ctx.lineTo(w, y);
-            ctx.stroke();
-            ctx.restore();
-
-            drawLabelPill(
-              ctx,
-              `FLIP ${fmtStrike(flip)}`,
-              labelRightEdge,
-              y,
-              true,
-              "rgba(24, 16, 6, 0.92)",
-              "rgba(245, 158, 11, 0.85)",
-              "#fcd34d"
-            );
-          }
-        }
-
-        if (Number.isFinite(king) && king > 0) {
+        if (king !== null) {
           const y = series.priceToCoordinate(king);
           if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            const isCwMag = Number.isFinite(cw) && Math.abs(king - cw) < 1e-4;
+            const isCwMag = cw !== null && Math.abs(king - cw) < 1e-4;
             ctx.save();
             ctx.strokeStyle = "rgba(251, 191, 36, 0.25)";
             ctx.lineWidth = 6;
@@ -220,15 +196,64 @@ class GexProfileRenderer {
             ctx.restore();
 
             const tag = isCwMag ? `CW·MAG ${fmtStrike(king)}` : `KING ${fmtStrike(king)}`;
-            drawLabelPill(
-              ctx,
-              tag,
-              labelRightEdge,
+            drawLevelPillWithGuide(tag, y, "rgba(32, 22, 4, 0.94)", "#fbbf24", "#fef08a");
+          }
+        }
+
+        if (flip !== null) {
+          const y = series.priceToCoordinate(flip);
+          if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
+            ctx.save();
+            ctx.strokeStyle = "#f59e0b";
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(w, y);
+            ctx.stroke();
+            ctx.restore();
+
+            drawLevelPillWithGuide(
+              `FLIP ${fmtStrike(flip)}`,
               y,
-              true,
-              "rgba(32, 22, 4, 0.94)",
-              "#fbbf24",
-              "#fef08a"
+              "rgba(24, 16, 6, 0.92)",
+              "rgba(245, 158, 11, 0.85)",
+              "#fcd34d"
+            );
+          }
+        }
+      }
+
+      // 2) GEX Walls (CW / PW diamond-dotted lines)
+      if (showWalls && gexWalls) {
+        const kingCoversCw =
+          showKingFlip && king !== null && cw !== null && Math.abs(king - cw) < 1e-4;
+
+        if (cw !== null && !kingCoversCw) {
+          const y = series.priceToCoordinate(cw);
+          if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
+            drawDiamondDottedLine(ctx, y, w, "rgba(34, 211, 238, 0.85)", [6, 5], 50);
+            const tag = repaired ? `CW ${fmtStrike(cw)}*` : `CW ${fmtStrike(cw)}`;
+            drawLevelPillWithGuide(
+              tag,
+              y,
+              "rgba(11, 14, 20, 0.9)",
+              "rgba(34, 211, 238, 0.7)",
+              "#67e8f9"
+            );
+          }
+        }
+
+        if (pw !== null) {
+          const y = series.priceToCoordinate(pw);
+          if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
+            drawDiamondDottedLine(ctx, y, w, "rgba(192, 132, 252, 0.88)", [5, 5], 46);
+            const tag = repaired ? `PW ${fmtStrike(pw)}*` : `PW ${fmtStrike(pw)}`;
+            drawLevelPillWithGuide(
+              tag,
+              y,
+              "rgba(11, 14, 20, 0.9)",
+              "rgba(192, 132, 252, 0.72)",
+              "#e9d5ff"
             );
           }
         }
@@ -236,19 +261,19 @@ class GexProfileRenderer {
 
       // 3) Right-axis Horizontal Profile Bars (Dealer GEX / Standard OI / 净Delta)
       if (showRightBars && rightProfile) {
-        this._drawRightBars(ctx, series, w, h, rightProfile, rightBarMode, deltaWinMin);
+        this._drawRightBars(ctx, series, w, h, rightProfile, rightBarMode, deltaWinMin, maxBarWidth);
       }
 
-      // 4) Candle Countdown Pill
+      // 4) Candle Countdown Pill (collision-avoided against level pills)
       if (showCountdown && countdownText) {
-        const spotNum = Number(spot);
-        let y = Number.isFinite(spotNum) && spotNum > 0 ? series.priceToCoordinate(spotNum) : null;
-        if (y === null || !Number.isFinite(y)) {
-          y = h - 22;
+        const spotNum = toFinitePos(spot);
+        let targetY = spotNum !== null ? series.priceToCoordinate(spotNum) : null;
+        if (targetY === null || !Number.isFinite(targetY)) {
+          targetY = h - 22;
         } else {
-          y = Math.min(h - 18, Math.max(20, y + 18));
+          targetY = Math.min(maxPillY, Math.max(minPillY, targetY + 20));
         }
-        const anchorX = showRightBars ? Math.max(120, w - 144) : w - 10;
+        const drawY = resolvePillY(targetY, placedPillYs, minPillY, maxPillY, 18);
         const borderColor = countdownPaused
           ? "rgba(148, 163, 184, 0.55)"
           : countdownUrgent
@@ -262,8 +287,8 @@ class GexProfileRenderer {
         drawLabelPill(
           ctx,
           countdownPaused ? `⏸ ${countdownText}` : `⏱ ${countdownText}`,
-          anchorX,
-          y,
+          labelRightEdge,
+          drawY,
           true,
           "rgba(11, 14, 20, 0.92)",
           borderColor,
@@ -273,7 +298,7 @@ class GexProfileRenderer {
     });
   }
 
-  _drawRightBars(ctx, series, w, h, rightProfile, rightBarMode, deltaWinMin) {
+  _drawRightBars(ctx, series, w, h, rightProfile, rightBarMode, deltaWinMin, maxBarWidthArg) {
     let rawMap = rightProfile.dealer;
     let modeTitle = "Dealer GEX";
     if (rightBarMode === "standard_oi") {
@@ -294,21 +319,21 @@ class GexProfileRenderer {
     const entries = [];
     if (rawMap && typeof rawMap === "object") {
       for (const [kStr, rawVal] of Object.entries(rawMap)) {
-        const strike = Number(kStr);
-        const val = Number(rawVal);
-        if (!Number.isFinite(strike) || strike <= 0 || !Number.isFinite(val) || val === 0) continue;
+        const strike = toFinitePos(kStr);
+        const val = toFiniteNum(rawVal);
+        if (strike === null || val === null || val === 0) continue;
         entries.push({ strike, val });
       }
     }
 
-    // Mode watermark badge at top-right
+    // Mode watermark badge at top-right (well clear of left HUD)
     drawLabelPill(
       ctx,
       modeTitle,
       w - 6,
       14,
       true,
-      "rgba(16, 21, 31, 0.9)",
+      "rgba(16, 21, 31, 0.92)",
       "rgba(43, 56, 80, 0.85)",
       "#94a3b8"
     );
@@ -325,7 +350,7 @@ class GexProfileRenderer {
     const plotted = [];
     for (const item of entries) {
       const y = series.priceToCoordinate(item.strike);
-      if (y === null || !Number.isFinite(y) || y < 24 || y > h - 10) continue;
+      if (y === null || !Number.isFinite(y) || y < 28 || y > h - 10) continue;
       plotted.push({ ...item, y });
     }
     if (plotted.length === 0) return;
@@ -338,7 +363,7 @@ class GexProfileRenderer {
     }
     const barH = Math.max(3, Math.min(12, Math.floor(minGap * 0.72)));
     const rightAxisX = w - 2;
-    const maxBarWidth = Math.min(128, Math.max(54, w * 0.14));
+    const maxBarWidth = maxBarWidthArg ?? Math.min(104, Math.max(48, w * 0.11));
 
     ctx.save();
     // Subtle vertical baseline
@@ -380,7 +405,8 @@ class GexProfileRenderer {
       if (placedYs.length >= 10) break;
       const frac = Math.abs(item.val) / maxAbs;
       if (frac < 0.14 && placedYs.length >= 4) continue;
-      if (placedYs.some((py) => Math.abs(py - item.y) < 13)) continue;
+      if (placedYs.some((py) => Math.abs(py - item.y) < 15)) continue;
+      if (item.y < 30) continue;
       placedYs.push(item.y);
 
       const barW = Math.max(2, Math.round(Math.min(1, frac) * maxBarWidth));

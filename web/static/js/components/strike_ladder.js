@@ -27,6 +27,12 @@ function fmtStrike(k) {
   return Math.abs(k - Math.round(k)) < 1e-4 ? String(Math.round(k)) : k.toFixed(1);
 }
 
+function toFinitePos(val) {
+  if (val === null || val === undefined || typeof val === "boolean" || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function fmtPrice(p) {
   if (!Number.isFinite(p)) return "--";
   return p >= 1000 ? p.toFixed(2) : p.toFixed(2);
@@ -137,23 +143,23 @@ export class StrikeLadderComponent {
   _buildDividers(state) {
     const gexWalls = state?.overlays?.gex_walls || {};
     const vwap = state?.overlays?.vwap || {};
-    const spot = Number(state?.spot);
-    const vwapPx = Number(
+    const spot = toFinitePos(state?.spot);
+    const vwapPx = toFinitePos(
       (state?.ticker === "SPX" ? vwap.latest_spx_vwap : vwap.latest_native_vwap) ?? vwap.latest_vwap
     );
 
     const raw = [
-      { price: Number(gexWalls.call_wall), cls: "cw", label: "CW", fmt: fmtStrike },
-      { price: Number(gexWalls.king_strike), cls: "king", label: "★ KING", fmt: fmtStrike },
-      { price: Number(gexWalls.gamma_flip), cls: "flip", label: "FLIP", fmt: fmtStrike },
+      { price: toFinitePos(gexWalls.call_wall), cls: "cw", label: "CW", fmt: fmtStrike },
+      { price: toFinitePos(gexWalls.king_strike), cls: "king", label: "★ KING", fmt: fmtStrike },
+      { price: toFinitePos(gexWalls.gamma_flip), cls: "flip", label: "FLIP", fmt: fmtStrike },
       { price: spot, cls: "spot", label: "▼ 现价", fmt: fmtPrice },
       { price: vwapPx, cls: "vwap", label: "VWAP", fmt: fmtPrice },
-      { price: Number(gexWalls.put_wall), cls: "pw", label: "PW", fmt: fmtStrike },
+      { price: toFinitePos(gexWalls.put_wall), cls: "pw", label: "PW", fmt: fmtStrike },
     ];
 
     const orderMap = { cw: 0, king: 1, flip: 2, spot: 3, vwap: 4, pw: 5 };
     return raw
-      .filter((m) => Number.isFinite(m.price) && m.price > 0)
+      .filter((m) => m.price !== null)
       .sort((a, b) => b.price - a.price || orderMap[a.cls] - orderMap[b.cls]);
   }
 

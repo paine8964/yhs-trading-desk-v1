@@ -571,4 +571,40 @@ def test_war_room_static_assets_and_index_smoke(tmp_path: Path) -> None:
         assert "addLineSeries" not in app_text
 
 
+def test_war_room_null_guards_and_layout_regression(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    _write_synthetic_session(archive, "2026-12-08")
+    app = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        initial_date="2026-12-08",
+        auto_start=False,
+    )
+    with TestClient(app) as client:
+        flow_tape_js = client.get("/static/js/components/flow_tape.js").text
+        app_js = client.get("/static/js/app.js").text
+        bands_js = client.get("/static/js/primitives/bands_vwap.js").text
+        gex_js = client.get("/static/js/primitives/gex_profile.js").text
+        css_text = client.get("/static/css/war_room.css").text
+
+        # Item 1: flow_tape.js guards strike_usd against null/<=0 before numeric rendering
+        assert "w.strike_usd !== null &&" in flow_tape_js
+        assert "Number.isFinite(strikeNum) && strikeNum > 0" in flow_tape_js
+
+        # Item 2: app.js and bands_vwap.js use strict null/boolean-safe numeric coercions
+        assert "function toFinitePos(val)" in app_js
+        assert "serverClockEpochMs: toFinitePos(state.clock_epoch_ms)" in app_js
+        assert "barEndEpochMs: toFinitePos(state.bar_end_epoch_ms)" in app_js
+        assert "const spot = toFinitePos(state.spot);" in app_js
+        assert "rawV === null" in bands_js
+
+        # Items 3, 4, 5, 6: layout spacing, label collision avoidance, bottom margins, and header wrapping
+        assert "calc(100% - 285px)" in css_text
+        assert "white-space: nowrap;" in css_text
+        assert ".tape-header" in css_text
+        assert "resolvePillY(" in gex_js
+        assert "scaleMargins: { top: 0.18, bottom: 0.2 }" in app_js
+
+
+
 
