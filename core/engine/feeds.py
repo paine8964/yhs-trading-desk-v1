@@ -159,18 +159,30 @@ class RelayLiveFeed:
             resp = await client.get(f"/bootstrap/{self.primary_ticker}")
             if resp.status_code == 200:
                 payload = resp.json()
-                if isinstance(payload, dict) and payload.get("enabled", True):
-                    return "bootstrap", payload
-        except httpx.HTTPError as exc:
+                if isinstance(payload, dict):
+                    if payload.get("enabled", True):
+                        return "bootstrap", payload
+                else:
+                    logger.warning(
+                        "Bootstrap returned non-dict JSON payload (%s), falling back to /snapshots",
+                        type(payload).__name__,
+                    )
+        except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Bootstrap fetch failed, falling back to /snapshots: %s", exc)
 
         try:
             snap_resp = await client.get("/snapshots")
             if snap_resp.status_code == 200:
                 snap_body = snap_resp.json()
-                snaps = snap_body.get("snapshots") if isinstance(snap_body, dict) else []
+                if not isinstance(snap_body, dict):
+                    logger.warning(
+                        "Snapshots returned non-dict JSON payload (%s), skipping snapshot hydration",
+                        type(snap_body).__name__,
+                    )
+                    return "none", None
+                snaps = snap_body.get("snapshots")
                 return "snapshots", snaps if isinstance(snaps, list) else []
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Snapshots fallback fetch failed: %s", exc)
 
         return "none", None
@@ -203,32 +215,34 @@ class RelayLiveFeed:
                 recv_task: asyncio.Task[str | bytes] | None = None
 
                 try:
-                    while not boot_task.done() and not stop_event.is_set():
-                        if recv_task is None:
-                            recv_task = asyncio.create_task(ws.recv())
-                        done, _ = await asyncio.wait(
-                            {boot_task, recv_task},
-                            timeout=0.5,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        if recv_task in done:
-                            raw = recv_task.result()
-                            recv_task = None
-                            env = _parse_ws_envelope(raw)
-                            if env is not None:
-                                buffered.append(env)
-                finally:
-                    if recv_task is not None and not recv_task.done():
-                        recv_task.cancel()
-                        await asyncio.gather(recv_task, return_exceptions=True)
+                    try:
+                        while not boot_task.done() and not stop_event.is_set():
+                            if recv_task is None:
+                                recv_task = asyncio.create_task(ws.recv())
+                            done, _ = await asyncio.wait(
+                                {boot_task, recv_task},
+                                timeout=0.5,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if recv_task in done:
+                                raw = recv_task.result()
+                                recv_task = None
+                                env = _parse_ws_envelope(raw)
+                                if env is not None:
+                                    buffered.append(env)
+                    finally:
+                        if recv_task is not None and not recv_task.done():
+                            recv_task.cancel()
+                            await asyncio.gather(recv_task, return_exceptions=True)
 
-                if stop_event.is_set():
+                    if stop_event.is_set():
+                        return
+
+                    mode, payload = await boot_task
+                finally:
                     if not boot_task.done():
                         boot_task.cancel()
-                        await asyncio.gather(boot_task, return_exceptions=True)
-                    return
-
-                mode, payload = await boot_task
+                    await asyncio.gather(boot_task, return_exceptions=True)
                 cutover_signals: list[SignalEvent] = []
                 if mode == "bootstrap" and isinstance(payload, dict):
                     self.engine.hydrate_from_bootstrap(payload)
@@ -263,25 +277,29 @@ class RelayLiveFeed:
                     await _invoke_callback(on_update, cutover_signals)
 
                 stop_wait_task = asyncio.create_task(stop_event.wait())
+                msg_task: asyncio.Task[str | bytes] | None = None
                 try:
                     while not stop_event.is_set():
-                        msg_task = asyncio.create_task(ws.recv())
+                        if msg_task is None:
+                            msg_task = asyncio.create_task(ws.recv())
                         done, _ = await asyncio.wait(
                             {msg_task, stop_wait_task},
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         if stop_wait_task in done:
-                            if not msg_task.done():
-                                msg_task.cancel()
-                                await asyncio.gather(msg_task, return_exceptions=True)
                             break
                         raw_msg = msg_task.result()
+                        msg_task = None
                         env = _parse_ws_envelope(raw_msg)
                         if env is None:
                             continue
                         signals = self.engine.on_event(env)
                         await _invoke_callback(on_update, signals)
                 finally:
+                    if msg_task is not None:
+                        if not msg_task.done():
+                            msg_task.cancel()
+                        await asyncio.gather(msg_task, return_exceptions=True)
                     if not stop_wait_task.done():
                         stop_wait_task.cancel()
                         await asyncio.gather(stop_wait_task, return_exceptions=True)

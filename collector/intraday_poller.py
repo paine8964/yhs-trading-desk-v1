@@ -131,15 +131,15 @@ class IntradayPoller:
                     break
 
     async def poll_spx_gex_once(self) -> None:
-        """Poll SPX 0DTE dealer-gex, dealer-heatmap, and SPY darkpool volume-price levels."""
+        """Poll SPX 0DTE dealer-heatmap, dealer-gex, and SPY darkpool volume-price levels."""
         if "SPX" not in self._config.index_tickers:
             return
 
         session_date = today_et_str()
         polled_at = _utc_now_iso()
 
-        await self._poll_dealer_gex("SPX", session_date, polled_at)
         await self._poll_dealer_heatmap("SPX", session_date, polled_at)
+        await self._poll_dealer_gex("SPX", session_date, polled_at)
         await self._poll_darkpool_levels("SPY", session_date, polled_at)
         logger.info(
             "SPX GEX/darkpool poll complete (quota_remaining=%s, rl_remaining=%s)",

@@ -280,7 +280,7 @@ export class StrikeLadderComponent {
       dBar.style.width = `${Math.min(100, Math.round((Math.abs(r.dealer) / maxDealer) * 100))}%`;
       const dSub = document.createElement("span");
       dSub.className = "ladder-sub";
-      dSub.textContent = r.dealer !== 0 ? (r.dealer >= 0 ? "+" : "-") : "";
+      dSub.textContent = "";
       const dVal = document.createElement("span");
       dVal.className = "ladder-val";
       dVal.style.color = r.dealer > 0 ? "#6ee7b7" : r.dealer < 0 ? "#fda4af" : "#64748b";

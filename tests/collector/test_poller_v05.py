@@ -171,6 +171,11 @@ async def test_poller_spx_gex_once_writes_and_publishes_spy_darkpool_levels(tmp_
         poller.close()
 
     rest.get_darkpool_levels.assert_awaited_once_with("SPY")
+    assert [p[0][0] for p in published] == [
+        "dealer_heatmap",
+        "dealer_gex",
+        "darkpool_levels",
+    ]
     dp_events = [p for p in published if p[0][0] == "darkpool_levels"]
     assert len(dp_events) == 1
     assert dp_events[0][1]["ticker"] == "SPY"

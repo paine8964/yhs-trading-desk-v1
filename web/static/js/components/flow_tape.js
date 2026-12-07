@@ -151,6 +151,9 @@ export class FlowTapeComponent {
     }
 
     if ((state.ticker || "SPX") !== "SPX") {
+      if (this._countBadge) {
+        this._countBadge.textContent = "--";
+      }
       const empty = document.createElement("div");
       empty.className = "empty-state";
       empty.textContent = `${state.ticker} 期权大单流将在后续阶段接入；请切换至 SPX 查看实时大单表。`;

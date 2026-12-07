@@ -205,3 +205,26 @@ def test_vwap_hydrate_native_equity_vwap_and_reset() -> None:
     assert calc.get_vwap_series("SPX") == []
     assert calc.get_vwap_series("TSLA") == []
     assert calc.get_flow_vwap_series() == []
+    assert calc._trade_med_sorted == {}
+
+
+def test_vwap_rolling_60_median_bisect_matches_statistics_median() -> None:
+    import statistics
+
+    calc = SpxVwapCalculator(outlier_band_pct=0.05)
+    t0 = parse_utc_ts("2026-12-04T15:20:00Z")
+    prices = [100.0 + ((i * 7) % 9) * 0.1 for i in range(95)]
+    for i, px in enumerate(prices):
+        assert calc.on_stock_trade("SPY", t0 + timedelta(seconds=i), px, 10) is True
+        win = calc._trade_med_win["SPY"]
+        sbuf = calc._trade_med_sorted["SPY"]
+        assert sbuf == sorted(win)
+        if len(sbuf) >= 5:
+            mid = len(sbuf) >> 1
+            med = sbuf[mid] if (len(sbuf) & 1) else 0.5 * (sbuf[mid - 1] + sbuf[mid])
+            assert med == pytest.approx(statistics.median(win))
+    assert len(calc._trade_med_sorted["SPY"]) == 60
+    # Outlier >5% above evicted rolling median still rejected
+    assert calc.on_stock_trade("SPY", t0 + timedelta(seconds=100), 112.0, 10) is False
+    calc.reset()
+    assert calc._trade_med_sorted == {}

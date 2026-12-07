@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -56,6 +57,7 @@ ALLOWED_TODAY_STREAMS = frozenset(
         "rest_darkpool_levels",
     }
 )
+_TODAY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 
 
 def _utc_now_iso() -> str:
@@ -287,6 +289,11 @@ class ThinRelayHub:
                 )
             query = parse_qs(parsed.query)
             session_date = query.get("date", [today_et_str()])[0]
+            if not _TODAY_DATE_RE.fullmatch(session_date):
+                return self._json_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"invalid date '{session_date}', expected YYYY-MM-DD"},
+                )
             ticker_filter = query.get("ticker", [""])[0].strip().upper()
             tail_raw = query.get("tail", ["2000"])[0]
             try:

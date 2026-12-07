@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import bisect
 import math
-import statistics
 from collections import deque
 from datetime import datetime, time
 from typing import Any
@@ -100,6 +100,7 @@ class SpxVwapCalculator:
         self._ratio_alpha = float(ratio_alpha)
 
         self._trade_med_win: dict[str, deque[float]] = {}
+        self._trade_med_sorted: dict[str, list[float]] = {}
         self._vwap_acc: dict[str, list[float]] = {}
         self._ticker_vwap_1m: dict[str, dict[int, float]] = {}
 
@@ -115,6 +116,7 @@ class SpxVwapCalculator:
     def reset(self) -> None:
         """Clear all VWAP accumulators, median filters, and series."""
         self._trade_med_win.clear()
+        self._trade_med_sorted.clear()
         self._vwap_acc.clear()
         self._ticker_vwap_1m.clear()
         self._spx_last_price = 0.0
@@ -207,16 +209,25 @@ class SpxVwapCalculator:
             return False
 
         win = self._trade_med_win.get(norm_ticker)
-        if win is None:
+        sbuf = self._trade_med_sorted.get(norm_ticker)
+        if win is None or sbuf is None:
             win = deque(maxlen=MAX_MEDIAN_WINDOW)
+            sbuf = []
             self._trade_med_win[norm_ticker] = win
+            self._trade_med_sorted[norm_ticker] = sbuf
 
-        if len(win) >= 5:
-            med = statistics.median(win)
+        n = len(sbuf)
+        if n >= 5:
+            mid = n >> 1
+            med = sbuf[mid] if (n & 1) else 0.5 * (sbuf[mid - 1] + sbuf[mid])
             if med > 0.0 and abs(px - med) / med > self._outlier_band_pct:
                 return False
 
+        if n == MAX_MEDIAN_WINDOW:
+            evicted = win[0]
+            sbuf.pop(bisect.bisect_left(sbuf, evicted))
         win.append(px)
+        bisect.insort(sbuf, px)
         acc = self._vwap_acc.get(norm_ticker)
         if acc is None:
             acc = [0.0, 0.0]

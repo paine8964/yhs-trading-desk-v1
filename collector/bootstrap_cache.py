@@ -531,9 +531,10 @@ class RelayBootstrapCache:
         is_buy: bool,
         delta_premium: float,
     ) -> None:
-        if self._flow_minute_buckets and self._flow_minute_buckets[-1]["minute_ts"] == minute_ts:
-            bucket = self._flow_minute_buckets[-1]
-        elif not self._flow_minute_buckets or minute_ts > self._flow_minute_buckets[-1]["minute_ts"]:
+        buckets = self._flow_minute_buckets
+        if buckets and buckets[-1]["minute_ts"] == minute_ts:
+            bucket = buckets[-1]
+        elif not buckets or minute_ts > buckets[-1]["minute_ts"]:
             bucket = {
                 "minute_ts": minute_ts,
                 "ts_utc": minute_iso,
@@ -542,9 +543,35 @@ class RelayBootstrapCache:
                 "put_buy": 0.0,
                 "put_sell": 0.0,
             }
-            self._flow_minute_buckets.append(bucket)
+            buckets.append(bucket)
         else:
-            return
+            bucket = None
+            insert_idx = 0
+            for idx in range(len(buckets) - 1, -1, -1):
+                cur_ts = buckets[idx]["minute_ts"]
+                if cur_ts == minute_ts:
+                    bucket = buckets[idx]
+                    break
+                if cur_ts < minute_ts:
+                    insert_idx = idx + 1
+                    break
+
+            if bucket is None:
+                maxlen = buckets.maxlen or MAX_BARS_1M
+                if len(buckets) >= maxlen:
+                    if insert_idx == 0:
+                        return
+                    buckets.popleft()
+                    insert_idx -= 1
+                bucket = {
+                    "minute_ts": minute_ts,
+                    "ts_utc": minute_iso,
+                    "call_buy": 0.0,
+                    "call_sell": 0.0,
+                    "put_buy": 0.0,
+                    "put_sell": 0.0,
+                }
+                buckets.insert(insert_idx, bucket)
 
         if right == "C":
             key = "call_buy" if is_buy else "call_sell"
@@ -555,9 +582,11 @@ class RelayBootstrapCache:
     def _update_thrust_15m(
         self, minute_ts: int, strike_key: str, signed_notional: float
     ) -> None:
-        cutoff = minute_ts - 15 * 60
-        while self._thrust_15m_buckets and self._thrust_15m_buckets[0][0] <= cutoff:
-            _, expired = self._thrust_15m_buckets.popleft()
+        buckets = self._thrust_15m_buckets
+        latest_ts = max(minute_ts, buckets[-1][0]) if buckets else minute_ts
+        cutoff = latest_ts - 15 * 60
+        while buckets and buckets[0][0] <= cutoff:
+            _, expired = buckets.popleft()
             for sk, val in expired.items():
                 new_val = self._delta_thrust_15m.get(sk, 0.0) - val
                 if abs(new_val) < 1e-6:
@@ -565,15 +594,28 @@ class RelayBootstrapCache:
                 else:
                     self._delta_thrust_15m[sk] = new_val
 
-        if self._thrust_15m_buckets and self._thrust_15m_buckets[-1][0] == minute_ts:
-            bucket = self._thrust_15m_buckets[-1][1]
-        elif not self._thrust_15m_buckets or minute_ts > self._thrust_15m_buckets[-1][0]:
+        if minute_ts <= cutoff:
+            return
+
+        if buckets and buckets[-1][0] == minute_ts:
+            bucket = buckets[-1][1]
+        elif not buckets or minute_ts > buckets[-1][0]:
             bucket = {}
-            self._thrust_15m_buckets.append((minute_ts, bucket))
+            buckets.append((minute_ts, bucket))
         else:
-            if minute_ts <= cutoff:
-                return
-            bucket = self._thrust_15m_buckets[-1][1]
+            bucket = None
+            insert_idx = 0
+            for idx in range(len(buckets) - 1, -1, -1):
+                cur_ts, cur_bucket = buckets[idx]
+                if cur_ts == minute_ts:
+                    bucket = cur_bucket
+                    break
+                if cur_ts < minute_ts:
+                    insert_idx = idx + 1
+                    break
+            if bucket is None:
+                bucket = {}
+                buckets.insert(insert_idx, (minute_ts, bucket))
 
         bucket[strike_key] = bucket.get(strike_key, 0.0) + signed_notional
         self._delta_thrust_15m[strike_key] = (

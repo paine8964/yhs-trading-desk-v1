@@ -511,3 +511,132 @@ def test_bootstrap_cache_handles_overflow_and_microsecond_timestamps() -> None:
         seq=1,
     )
     assert cache.export_bootstrap("SPX")["last_seq"] == 1
+
+
+def test_bootstrap_cache_out_of_order_flow_minute_bucket_and_thrust_15m() -> None:
+    cache = RelayBootstrapCache()
+    cache.ingest(
+        "chain_snapshot",
+        "SPX",
+        {
+            "ticker": "SPX",
+            "expiration": "2026-12-07",
+            "data": {
+                "underlying_price_usd": 7300.0,
+                "contracts": [{"strike_usd": 7300.0, "right": "C", "delta": 0.50}],
+            },
+        },
+        "2026-12-07T15:00:00Z",
+        seq=1,
+    )
+
+    def _flow(agg_id: str, ts: str, prem: float, contracts: int, seq: int) -> None:
+        cache.ingest(
+            "flow",
+            "SPX",
+            {
+                "aggregate_id": agg_id,
+                "kind": "order",
+                "min_dte": 0,
+                "right": "C",
+                "side": "at_ask",
+                "min_strike_usd": 7300.0,
+                "max_strike_usd": 7300.0,
+                "contracts": contracts,
+                "premium_usd": prem,
+                "underlying_price_usd": 7300.0,
+                "occurred_at": ts,
+            },
+            ts,
+            seq=seq,
+        )
+
+    # T = 15:02 arrives first, then out-of-order T-1m (15:01) and T-2m (15:00)
+    _flow("f-t", "2026-12-07T15:02:10Z", 10_000.0, 10, seq=2)
+    _flow("f-t1a", "2026-12-07T15:01:05Z", 5_000.0, 5, seq=3)
+    _flow("f-t1b", "2026-12-07T15:01:45Z", 3_000.0, 3, seq=4)
+    _flow("f-t0", "2026-12-07T15:00:20Z", 2_000.0, 2, seq=5)
+
+    boot = cache.export_bootstrap("SPX")
+    buckets = boot["flow_minute_buckets"]
+    assert [b["ts_utc"] for b in buckets] == [
+        "2026-12-07T15:00:00Z",
+        "2026-12-07T15:01:00Z",
+        "2026-12-07T15:02:00Z",
+    ]
+    assert [b["call_buy"] for b in buckets] == [2_000.0, 8_000.0, 10_000.0]
+
+    # Verify _thrust_15m_buckets stayed strictly ascending and expires T-1m at 15:16 (cutoff=15:01)
+    assert [ts for ts, _ in cache._thrust_15m_buckets] == sorted(
+        ts for ts, _ in cache._thrust_15m_buckets
+    )
+    assert len(cache._thrust_15m_buckets) == 3
+    _flow("f-t16", "2026-12-07T15:16:05Z", 4_000.0, 4, seq=6)
+    # 15:00 and 15:01 are <= 15:01 cutoff -> expired; 15:02 (10) + 15:16 (4) = 14 contracts remain
+    expected_remaining = 14 * 100.0 * 0.50 * 7300.0
+    assert cache.export_bootstrap("SPX")["delta_thrust_15m"]["7300.0"] == pytest.approx(
+        expected_remaining
+    )
+    # Out-of-order flow already older than 15m cutoff (14:59 <= 15:01) does not pollute 15m thrust
+    _flow("f-stale", "2026-12-07T14:59:00Z", 1_000.0, 1, seq=7)
+    assert cache.export_bootstrap("SPX")["delta_thrust_15m"]["7300.0"] == pytest.approx(
+        expected_remaining
+    )
+
+    # Full 480-bucket deque: drop older-than-horizon, update in-place, and insert inside window
+    cache_full = RelayBootstrapCache()
+    base_ts = 1_765_100_040  # aligned minute
+    for i in range(480):
+        m_ts = base_ts + i * 120  # 2-minute steps leave odd minutes open for sorted insertion
+        cache_full._update_flow_minute_bucket(m_ts, f"m-{i}", "C", True, 100.0)
+    assert len(cache_full._flow_minute_buckets) == 480
+
+    # Older than oldest while at capacity 480 -> dropped
+    cache_full._update_flow_minute_bucket(base_ts - 60, "too-old", "C", True, 999.0)
+    assert len(cache_full._flow_minute_buckets) == 480
+    assert cache_full._flow_minute_buckets[0]["minute_ts"] == base_ts
+
+    # Update existing oldest bucket in place
+    cache_full._update_flow_minute_bucket(base_ts, "m-0", "C", True, 50.0)
+    assert cache_full._flow_minute_buckets[0]["call_buy"] == pytest.approx(150.0)
+
+    # Insert missing odd minute inside window -> evicts oldest (base_ts) and preserves ascending order
+    cache_full._update_flow_minute_bucket(base_ts + 180, "m-mid", "P", False, 75.0)
+    assert len(cache_full._flow_minute_buckets) == 480
+    mts_list = [b["minute_ts"] for b in cache_full._flow_minute_buckets]
+    assert mts_list == sorted(mts_list)
+    assert base_ts not in mts_list
+    assert (base_ts + 180) in mts_list
+
+
+@pytest.mark.asyncio
+async def test_relay_today_endpoint_rejects_invalid_date_format(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw" / "2026-12-07"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "ws_flow.jsonl").write_text(
+        json.dumps({"ticker": "SPX", "premium_usd": 1000}) + "\n", encoding="utf-8"
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"YHS_WS_API_KEY=sk_live_w\nYHS_REST_API_KEY=sk_live_r\n"
+        f"DATA_DIR={tmp_path.as_posix()}\n",
+        encoding="utf-8",
+    )
+    hub = ThinRelayHub(load_config(env_file))
+
+    for bad_date in ("../../etc", "2026-12-7", "2026/12/07", "2026-12-07%0A"):
+        resp = await hub._process_request(
+            None,  # type: ignore[arg-type]
+            Request(path=f"/today/ws_flow?date={bad_date}", headers=Headers()),
+        )
+        assert resp is not None
+        assert resp.status_code == 400
+        assert "invalid date" in json.loads(resp.body.decode("utf-8"))["error"]
+
+    ok_resp = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/today/ws_flow?date=2026-12-07", headers=Headers()),
+    )
+    assert ok_resp is not None
+    assert ok_resp.status_code == 200
+    assert "SPX" in ok_resp.body.decode("utf-8")

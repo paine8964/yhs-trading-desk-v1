@@ -837,3 +837,181 @@ async def test_parquet_replay_run_seek_concurrency_race_does_not_overwrite_seek(
                 allow_step.set()
                 stop_ev.set()
                 await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_relay_live_feed_ws_failure_cancels_pending_boot_task() -> None:
+    import gc
+    from websockets.exceptions import ConnectionClosed
+
+    boot_started = asyncio.Event()
+    hold_boot = asyncio.Event()
+    boot_cancelled = False
+
+    class _FailOnRecvWs:
+        async def __aenter__(self) -> _FailOnRecvWs:
+            return self
+
+        async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+            return None
+
+        async def recv(self) -> str:
+            await boot_started.wait()
+            raise ConnectionClosed(None, None)
+
+    async def _slow_bootstrap(request: httpx.Request) -> httpx.Response:
+        nonlocal boot_cancelled
+        if request.url.path.startswith("/bootstrap"):
+            boot_started.set()
+            try:
+                await hold_boot.wait()
+            except asyncio.CancelledError:
+                boot_cancelled = True
+                raise
+        return httpx.Response(status_code=200, json={"snapshots": []})
+
+    transport = httpx.MockTransport(_slow_bootstrap)
+    real_async_client = httpx.AsyncClient
+
+    def _client_factory(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    engine = CoreEngine()
+    feed = RelayLiveFeed(hub_url="ws://127.0.0.1:8765/relay", engine=engine, tickers=("SPX",))
+    stop_ev = asyncio.Event()
+
+    captured_boot_tasks: list[asyncio.Task[object]] = []
+    real_create_task = asyncio.create_task
+
+    def _spy_create_task(coro: object, *args: object, **kwargs: object) -> asyncio.Task[object]:
+        task = real_create_task(coro, *args, **kwargs)  # type: ignore[arg-type]
+        if getattr(getattr(coro, "cr_code", None), "co_name", "") == "_fetch_bootstrap_and_snapshots":
+            captured_boot_tasks.append(task)
+        return task
+
+    with (
+        patch("core.engine.feeds.websockets.connect", return_value=_FailOnRecvWs()),
+        patch("core.engine.feeds.httpx.AsyncClient", side_effect=_client_factory),
+        patch("core.engine.feeds.asyncio.create_task", side_effect=_spy_create_task),
+    ):
+        with pytest.raises(ConnectionClosed):
+            await feed._consume_once(stop_ev, None)
+
+    gc.collect()
+    assert len(captured_boot_tasks) == 1
+    assert captured_boot_tasks[0].done()
+    assert captured_boot_tasks[0].cancelled()
+    assert boot_cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_relay_live_feed_survives_malformed_json_200_from_bootstrap_and_snapshots() -> None:
+    # 1) Non-JSON 200 from /bootstrap falls back cleanly to /snapshots
+    async def _bad_boot_good_snap(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/bootstrap"):
+            return httpx.Response(
+                status_code=200,
+                headers={"content-type": "application/json"},
+                content=b"{truncated-not-json",
+            )
+        return httpx.Response(
+            status_code=200,
+            json={
+                "snapshots": [
+                    {
+                        "seq": 1,
+                        "channel": "index_price",
+                        "ticker": "SPX",
+                        "ts_utc": "2026-12-07T14:30:00Z",
+                        "data": {"ticker": "SPX", "index_points": 7305.0, "as_of": "2026-12-07T14:30:00Z"},
+                    }
+                ]
+            },
+        )
+
+    ws_frames1: asyncio.Queue[str] = asyncio.Queue()
+    await ws_frames1.put(
+        json.dumps(
+            {
+                "seq": 2,
+                "channel": "index_price",
+                "ticker": "SPX",
+                "ts_utc": "2026-12-07T14:31:00Z",
+                "data": {"ticker": "SPX", "index_points": 7310.0, "as_of": "2026-12-07T14:31:00Z"},
+            }
+        )
+    )
+
+    real_async_client = httpx.AsyncClient
+    t1 = httpx.MockTransport(_bad_boot_good_snap)
+
+    def _cf1(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = t1
+        return real_async_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    eng1 = CoreEngine()
+    feed1 = RelayLiveFeed(hub_url="ws://127.0.0.1:8765/relay", engine=eng1, tickers=("SPX",))
+    got1 = asyncio.Event()
+
+    def _on_upd1(_sigs: list) -> None:
+        if eng1.last_applied_seq >= 2:
+            got1.set()
+
+    stop1 = asyncio.Event()
+    with (
+        patch("core.engine.feeds.websockets.connect", return_value=_InMemoryWs(ws_frames1)),
+        patch("core.engine.feeds.httpx.AsyncClient", side_effect=_cf1),
+    ):
+        task1 = asyncio.create_task(feed1.run(stop1, on_update=_on_upd1))
+        try:
+            await asyncio.wait_for(got1.wait(), timeout=2.0)
+            assert eng1.get_state("SPX")["spot"] == pytest.approx(7310.0)
+        finally:
+            stop1.set()
+            await asyncio.wait_for(task1, timeout=2.0)
+
+    # 2) Non-dict / non-JSON 200 from both /bootstrap and /snapshots degrades to ('none', None)
+    async def _both_bad(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/bootstrap"):
+            return httpx.Response(status_code=200, content=b"[1, 2, 3]")
+        return httpx.Response(status_code=200, content=b"<html>bad gateway</html>")
+
+    ws_frames2: asyncio.Queue[str] = asyncio.Queue()
+    await ws_frames2.put(
+        json.dumps(
+            {
+                "seq": 5,
+                "channel": "index_price",
+                "ticker": "SPX",
+                "ts_utc": "2026-12-07T14:32:00Z",
+                "data": {"ticker": "SPX", "index_points": 7325.0, "as_of": "2026-12-07T14:32:00Z"},
+            }
+        )
+    )
+    t2 = httpx.MockTransport(_both_bad)
+
+    def _cf2(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = t2
+        return real_async_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    eng2 = CoreEngine()
+    feed2 = RelayLiveFeed(hub_url="ws://127.0.0.1:8765/relay", engine=eng2, tickers=("SPX",))
+    got2 = asyncio.Event()
+
+    def _on_upd2(_sigs: list) -> None:
+        if eng2.last_applied_seq >= 5:
+            got2.set()
+
+    stop2 = asyncio.Event()
+    with (
+        patch("core.engine.feeds.websockets.connect", return_value=_InMemoryWs(ws_frames2)),
+        patch("core.engine.feeds.httpx.AsyncClient", side_effect=_cf2),
+    ):
+        task2 = asyncio.create_task(feed2.run(stop2, on_update=_on_upd2))
+        try:
+            await asyncio.wait_for(got2.wait(), timeout=2.0)
+            assert eng2.get_state("SPX")["spot"] == pytest.approx(7325.0)
+        finally:
+            stop2.set()
+            await asyncio.wait_for(task2, timeout=2.0)

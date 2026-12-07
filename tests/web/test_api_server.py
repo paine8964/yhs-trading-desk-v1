@@ -606,5 +606,47 @@ def test_war_room_null_guards_and_layout_regression(tmp_path: Path) -> None:
         assert "scaleMargins: { top: 0.18, bottom: 0.2 }" in app_js
 
 
+def test_war_room_seek_resets_event_log_and_non_spx_ui_guards(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    _write_synthetic_session(archive, "2026-12-08")
+    app = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        initial_date="2026-12-08",
+        auto_start=False,
+    )
+    with TestClient(app) as client:
+        app_js = client.get("/static/js/app.js").text
+        flow_tape_js = client.get("/static/js/components/flow_tape.js").text
+        strike_ladder_js = client.get("/static/js/components/strike_ladder.js").text
+
+        # Rewinding replay via triggerSeek must reset eventLog tracking before _postPlayback
+        seek_start = app_js.index("const triggerSeek =")
+        seek_end = app_js.index("this.el.btnSeekEt.addEventListener", seek_start)
+        seek_block = app_js[seek_start:seek_end]
+        assert "this.eventLog.resetTracking()" in seek_block
+        assert seek_block.index("this.eventLog.resetTracking()") < seek_block.index(
+            "this._postPlayback("
+        )
+
+        # Countdown loop caches last rendered state to skip redundant Canvas2D repaints
+        cd_start = app_js.index("_updateCountdownDisplay() {")
+        cd_block = app_js[cd_start:]
+        assert "this._lastCountdownState" in cd_block
+        assert "last.countdownText === nextText" in cd_block
+
+        # Non-SPX tickers show '--' for SPX-only bias metrics and flow-tape badge
+        bias_start = app_js.index("_updateBiasChart(state, cleanCandles) {")
+        bias_end = app_js.index("_updateHud(state, cleanCandles) {", bias_start)
+        bias_block = app_js[bias_start:bias_end]
+        assert 'const isSpx = (state.ticker || "SPX") === "SPX";' in bias_block
+        assert "isSpx ? toFiniteNum(latestCp.net_bias) : null" in bias_block
+        assert "isSpx ? toFiniteNum(latestCp.bar_net) : null" in bias_block
+        assert 'this._countBadge.textContent = "--";' in flow_tape_js
+
+        # Strike ladder omits redundant +/- in dSub alongside signed fmtCompactUsd
+        assert 'dSub.textContent = "";' in strike_ladder_js
+
+
 
 

@@ -201,6 +201,11 @@ class WarRoomApp {
       mode: "replay",
       speed: 10,
     };
+    this._lastCountdownState = {
+      countdownText: null,
+      countdownUrgent: false,
+      countdownPaused: false,
+    };
 
     this.ws = null;
     this.wsReconnectTimer = null;
@@ -640,11 +645,12 @@ class WarRoomApp {
     });
 
     // Seek ET
-    const triggerSeek = () => {
+    const triggerSeek = async () => {
       const raw = (this.el.seekEtInput.value || "").trim();
       if (!raw) return;
       this.pendingFit = true;
-      this._postPlayback({ mode: "replay", seek_et: raw });
+      this.eventLog.resetTracking();
+      await this._postPlayback({ mode: "replay", seek_et: raw });
     };
     this.el.btnSeekEt.addEventListener("click", triggerSeek);
     this.el.seekEtInput.addEventListener("keydown", (ev) => {
@@ -1044,9 +1050,10 @@ class WarRoomApp {
       if (trough === null || pt.value < trough) trough = pt.value;
     }
 
+    const isSpx = (state.ticker || "SPX") === "SPX";
     const latestCp = state.overlays?.cp_net_flow?.latest || {};
-    const netBias = toFiniteNum(latestCp.net_bias);
-    const barNet = toFiniteNum(latestCp.bar_net);
+    const netBias = isSpx ? toFiniteNum(latestCp.net_bias) : null;
+    const barNet = isSpx ? toFiniteNum(latestCp.bar_net) : null;
 
     this.el.biasCurVal.textContent = netBias !== null ? formatCompactUsd(netBias, true) : "--";
     this.el.biasCurVal.style.color = netBias === null ? "#94a3b8" : netBias >= 0 ? "#10b981" : "#f43f5e";
@@ -1149,28 +1156,42 @@ class WarRoomApp {
   }
 
   _updateCountdownDisplay() {
-    if (!this.layers || !this.layers.isEnabled("candle_countdown")) {
-      this.gexPrimitive.setState({ countdownText: null });
-      return;
-    }
-    const { serverClockEpochMs, barEndEpochMs, anchorPerfMs, paused, mode, speed } = this.countdownAnchor;
-    if (!Number.isFinite(serverClockEpochMs) || !Number.isFinite(barEndEpochMs)) {
-      this.gexPrimitive.setState({ countdownText: null });
-      return;
+    if (!this.gexPrimitive) return;
+    let nextText = null;
+    let nextUrgent = false;
+    let nextPaused = false;
+
+    if (this.layers && this.layers.isEnabled("candle_countdown")) {
+      const { serverClockEpochMs, barEndEpochMs, anchorPerfMs, paused, mode, speed } = this.countdownAnchor;
+      if (Number.isFinite(serverClockEpochMs) && Number.isFinite(barEndEpochMs)) {
+        const rate = mode === "live" ? 1 : paused ? 0 : speed;
+        const elapsedMs = Math.max(0, performance.now() - anchorPerfMs) * rate;
+        const estimatedServerMs = serverClockEpochMs + elapsedMs;
+        const maxSec = Math.max(60, this.tfMin * 60);
+        const rawRemSec = Math.ceil((barEndEpochMs - estimatedServerMs) / 1000);
+        const remSec = Math.max(0, Math.min(maxSec, rawRemSec));
+
+        nextText = formatMmSs(remSec);
+        nextUrgent = remSec <= 10 && !paused;
+        nextPaused = mode === "replay" && paused;
+      }
     }
 
-    const rate = mode === "live" ? 1 : paused ? 0 : speed;
-    const elapsedMs = Math.max(0, performance.now() - anchorPerfMs) * rate;
-    const estimatedServerMs = serverClockEpochMs + elapsedMs;
-    const maxSec = Math.max(60, this.tfMin * 60);
-    const rawRemSec = Math.ceil((barEndEpochMs - estimatedServerMs) / 1000);
-    const remSec = Math.max(0, Math.min(maxSec, rawRemSec));
-
-    this.gexPrimitive.setState({
-      countdownText: formatMmSs(remSec),
-      countdownUrgent: remSec <= 10 && !paused,
-      countdownPaused: mode === "replay" && paused,
-    });
+    const last = this._lastCountdownState;
+    if (
+      last &&
+      last.countdownText === nextText &&
+      last.countdownUrgent === nextUrgent &&
+      last.countdownPaused === nextPaused
+    ) {
+      return;
+    }
+    this._lastCountdownState = {
+      countdownText: nextText,
+      countdownUrgent: nextUrgent,
+      countdownPaused: nextPaused,
+    };
+    this.gexPrimitive.setState(this._lastCountdownState);
   }
 }
 
