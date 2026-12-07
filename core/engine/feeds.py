@@ -9,6 +9,7 @@ import json
 import logging
 import threading
 from datetime import datetime, timedelta, timezone
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
@@ -37,6 +38,7 @@ DEFAULT_CORE_TICKERS: tuple[str, ...] = (
 )
 
 _IGNORE_WS_CHANNELS = frozenset({"hello", "heartbeat", "ping", "pong", "subscribed", "ack"})
+_MERGE_KEY = itemgetter(0, 1)
 
 
 async def _invoke_callback(
@@ -712,10 +714,15 @@ class ParquetReplayFeed:
             sql = f"SELECT ticker, as_of, index_points FROM read_parquet(?) WHERE ticker IN ({ph}) AND as_of > ? AND as_of <= ? ORDER BY as_of ASC"
             params = [idx_g, *self.tickers, _to_naive_utc(lo_utc), hi_naive]
 
+        utc = timezone.utc
         for tk, as_of, px in con.execute(sql, params).fetchall():
             if as_of is None or px is None:
                 continue
-            ts_utc = _duck_ts_to_utc(as_of)
+            ts_utc = (
+                as_of.replace(tzinfo=utc)
+                if (type(as_of) is datetime and as_of.tzinfo is None)
+                else _duck_ts_to_utc(as_of)
+            )
             norm_tk = tk if tk.isupper() else tk.strip().upper()
             yield (ts_utc, 1, norm_tk, float(px))
 
@@ -734,10 +741,15 @@ class ParquetReplayFeed:
             sql = f"SELECT ticker, reported_at, price_usd, size FROM read_parquet(?) WHERE ticker IN ({ph}) AND reported_at > ? AND reported_at <= ? ORDER BY reported_at ASC"
             params = [tr_g, *self.tickers, _to_naive_utc(lo_utc), hi_naive]
 
+        utc = timezone.utc
         for tk, rep_at, px, sz in con.execute(sql, params).fetchall():
             if rep_at is None or px is None:
                 continue
-            ts_utc = _duck_ts_to_utc(rep_at)
+            ts_utc = (
+                rep_at.replace(tzinfo=utc)
+                if (type(rep_at) is datetime and rep_at.tzinfo is None)
+                else _duck_ts_to_utc(rep_at)
+            )
             norm_tk = tk if tk.isupper() else tk.strip().upper()
             yield (ts_utc, 2, norm_tk, float(px), int(sz or 0))
 
@@ -837,7 +849,7 @@ class ParquetReplayFeed:
                 self._iter_chunk_index(con, lo_utc, win_end),
                 self._iter_chunk_trades(con, lo_utc, win_end),
                 self._iter_chunk_flow(con, lo_utc, win_end),
-                key=lambda item: (item[0], item[1]),
+                key=_MERGE_KEY,
             )
             batch = list(merged)
             if batch:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from core.engine.dedup import FlowAggregateDiffer
@@ -19,7 +19,12 @@ _THRUST_EPS = 1e-9
 
 
 def _finite_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
+    t = type(val)
+    if t is float:
+        return val if math.isfinite(val) else None
+    if t is int:
+        return float(val)
+    if val is None or t is bool:
         return None
     try:
         num = float(val)
@@ -53,7 +58,19 @@ def _norm_strike(strike: float) -> float:
     return round(float(strike), 4)
 
 
+_MIN_EP_CACHE: tuple[datetime, datetime, int] | None = None
+
+
 def _minute_epoch(dt: datetime) -> int:
+    global _MIN_EP_CACHE
+    if type(dt) is datetime and dt.tzinfo is timezone.utc:
+        c = _MIN_EP_CACHE
+        if c is not None and c[0] <= dt < c[1]:
+            return c[2]
+        ep = (int(dt.timestamp()) // 60) * 60
+        b_start = datetime.fromtimestamp(ep, tz=timezone.utc)
+        _MIN_EP_CACHE = (b_start, b_start + timedelta(minutes=1), ep)
+        return ep
     return (int(dt.timestamp()) // 60) * 60
 
 
@@ -69,6 +86,8 @@ def _extract_event_ts(record: dict[str, Any]) -> datetime | None:
         raw = record.get(key)
         if raw is None or raw == "":
             continue
+        if type(raw) is datetime and raw.tzinfo is timezone.utc:
+            return raw
         try:
             return parse_utc_ts(raw)
         except ValueError:
@@ -94,12 +113,14 @@ def _resolve_strike_bounds(record: dict[str, Any]) -> tuple[float | None, float 
 def _resolve_single_strike(min_k: float | None, max_k: float | None) -> float | None:
     if min_k is None or max_k is None:
         return None
-    if math.isclose(min_k, max_k, rel_tol=0.0, abs_tol=1e-6):
+    if min_k == max_k or math.isclose(min_k, max_k, rel_tol=0.0, abs_tol=1e-6):
         return _norm_strike(min_k)
     return None
 
 
 def _norm_right(raw: Any) -> str | None:
+    if type(raw) is str and (raw == "C" or raw == "P"):
+        return raw
     if raw is None:
         return None
     val = str(raw).strip().upper()
@@ -107,6 +128,8 @@ def _norm_right(raw: Any) -> str | None:
 
 
 def _norm_side(raw: Any) -> str | None:
+    if type(raw) is str and (raw in ACTIVE_BUY_SIDES or raw in ACTIVE_SELL_SIDES):
+        return raw
     if raw is None:
         return None
     val = str(raw).strip().lower()
@@ -375,9 +398,12 @@ class SpxFlowLadderEngine:
             return None
 
         raw_ticker = record.get("ticker")
-        ticker = str(raw_ticker).strip().upper() if raw_ticker is not None else "SPX"
-        if not ticker:
+        if raw_ticker == "SPX" or raw_ticker is None:
             ticker = "SPX"
+        else:
+            ticker = str(raw_ticker).strip().upper()
+            if not ticker:
+                ticker = "SPX"
         if ticker != "SPX":
             return None
 

@@ -48,16 +48,25 @@ class FlowAggregateDiffer:
         ts_epoch: float,
     ) -> tuple[int, float]:
         """Return monotonic `(delta_contracts, delta_premium_usd)` since last frame."""
-        c = max(0, int(contracts))
-        p = max(0.0, float(premium_usd))
-        ts = float(ts_epoch)
-        key = str(aggregate_id)
+        c = contracts if (type(contracts) is int and contracts >= 0) else max(0, int(contracts))
+        p = (
+            premium_usd
+            if (type(premium_usd) is float and premium_usd >= 0.0)
+            else max(0.0, float(premium_usd))
+        )
+        ts = ts_epoch if type(ts_epoch) is float else float(ts_epoch)
+        key = aggregate_id if type(aggregate_id) is str else str(aggregate_id)
 
-        if key in self._seen:
-            prev_c, prev_p, prev_ts = self._seen[key]
-            dc = max(0, c - prev_c)
-            dp = max(0.0, p - prev_p)
-            self._seen[key] = (max(prev_c, c), max(prev_p, p), max(prev_ts, ts))
+        prev = self._seen.get(key)
+        if prev is not None:
+            prev_c, prev_p, prev_ts = prev
+            dc = c - prev_c if c > prev_c else 0
+            dp = p - prev_p if p > prev_p else 0.0
+            self._seen[key] = (
+                c if c > prev_c else prev_c,
+                p if p > prev_p else prev_p,
+                ts if ts > prev_ts else prev_ts,
+            )
             self._seen.move_to_end(key)
             return dc, dp
 

@@ -345,11 +345,12 @@ class CoreEngine:
         self.last_applied_seq: int = 0
         self._last_spot: dict[str, float] = {}
         self._open_0930: dict[str, tuple[date, float]] = {}
+        self._open_0930_recorded: set[str] = set()
         self._spx_delta_cache: dict[tuple[float, str], float] = {}
         self._latest_atm_iv: dict[str, float] = {}
-        self._rth_0930_bounds_cache: tuple[int, int, int, date] | None = None
+        self._rth_0930_bounds_cache: tuple[datetime, datetime, datetime | None, datetime | None, date] | None = None
         self._flow_event_ts: datetime | None = None
-        self._flow_bsm_ctx: tuple[int, float, float] | None = None
+        self._flow_bsm_ctx: tuple[datetime, datetime, float, float] | None = None
         self._flow_bsm_cache: dict[tuple[float, float, str], float] = {}
 
     def reset(self) -> None:
@@ -363,6 +364,7 @@ class CoreEngine:
             self.last_applied_seq = 0
             self._last_spot.clear()
             self._open_0930.clear()
+            self._open_0930_recorded.clear()
             self._spx_delta_cache.clear()
             self._latest_atm_iv.clear()
             self._rth_0930_bounds_cache = None
@@ -377,43 +379,68 @@ class CoreEngine:
             self._em_trackers[norm_ticker] = tracker
         return tracker
 
-    def _rth_0930_minute_window(self, dt_utc: datetime) -> tuple[int, date] | None:
-        """Return (09:30_epoch_sec, et_date) when dt_utc falls on a weekday UTC day."""
-        ep = int(dt_utc.timestamp())
+    def _rth_0930_minute_window(
+        self, dt_utc: datetime
+    ) -> tuple[datetime, datetime, datetime | None, datetime | None, date]:
+        """Return UTC bounds (day_start, day_end, open_0930_start, open_0930_end, et_date)."""
+        if dt_utc.tzinfo is None:
+            dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+        elif dt_utc.tzinfo is not timezone.utc:
+            dt_utc = dt_utc.astimezone(timezone.utc)
         cache = self._rth_0930_bounds_cache
-        if cache is not None and cache[0] <= ep < cache[1]:
-            return (cache[2], cache[3]) if cache[2] >= 0 else None
+        if cache is not None and cache[0] <= dt_utc < cache[1]:
+            return cache
         dt_et = dt_utc.astimezone(ET_ZONE)
         et_date = dt_et.date()
         day_start_et = dt_et.replace(hour=0, minute=0, second=0, microsecond=0)
         day_end_et = day_start_et + timedelta(days=1)
-        open_0930_ep = (
-            int(day_start_et.replace(hour=9, minute=30).astimezone(timezone.utc).timestamp())
-            if dt_et.weekday() < 5
-            else -1
-        )
-        self._rth_0930_bounds_cache = (
-            int(day_start_et.timestamp()),
-            int(day_end_et.timestamp()),
-            open_0930_ep,
+        if dt_et.weekday() < 5:
+            open_start_utc: datetime | None = day_start_et.replace(
+                hour=9, minute=30
+            ).astimezone(timezone.utc)
+            open_end_utc: datetime | None = open_start_utc + timedelta(minutes=1)
+        else:
+            open_start_utc = None
+            open_end_utc = None
+        if cache is None or cache[4] != et_date:
+            self._open_0930_recorded.clear()
+        bounds = (
+            day_start_et.astimezone(timezone.utc),
+            day_end_et.astimezone(timezone.utc),
+            open_start_utc,
+            open_end_utc,
             et_date,
         )
-        return (open_0930_ep, et_date) if open_0930_ep >= 0 else None
+        self._rth_0930_bounds_cache = bounds
+        return bounds
 
     def _record_open_0930(
         self, norm_ticker: str, dt_utc: datetime, open_px: float, *, overwrite: bool = False
     ) -> None:
-        bounds = self._rth_0930_minute_window(dt_utc)
-        if bounds is None:
+        if dt_utc.tzinfo is None:
+            dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+        elif dt_utc.tzinfo is not timezone.utc:
+            dt_utc = dt_utc.astimezone(timezone.utc)
+        cache = self._rth_0930_bounds_cache
+        if not overwrite and norm_ticker in self._open_0930_recorded:
+            if cache is not None and cache[0] <= dt_utc < cache[1]:
+                return
+        if cache is None or not (cache[0] <= dt_utc < cache[1]):
+            cache = self._rth_0930_minute_window(dt_utc)
+        open_start_utc = cache[2]
+        open_end_utc = cache[3]
+        if open_start_utc is None or open_end_utc is None:
             return
-        open_0930_ep, et_date = bounds
+        if not (open_start_utc <= dt_utc < open_end_utc):
+            return
+        et_date = cache[4]
         if not overwrite:
             existing = self._open_0930.get(norm_ticker)
             if existing is not None and existing[0] == et_date:
+                self._open_0930_recorded.add(norm_ticker)
                 return
-        ep = int(dt_utc.timestamp())
-        if open_0930_ep <= ep < open_0930_ep + 60:
-            self._open_0930[norm_ticker] = (et_date, float(open_px))
+        self._open_0930[norm_ticker] = (et_date, float(open_px))
+        self._open_0930_recorded.add(norm_ticker)
 
     def _get_open_0930(self, norm_ticker: str) -> float | None:
         entry = self._open_0930.get(norm_ticker)
@@ -694,6 +721,9 @@ class CoreEngine:
                 elif code == 2:
                     self.clock.advance(ts_utc)
                     self._apply_stock_trade_unlocked(ticker, ts_utc, item[3], item[4])
+                elif item[3] == "flow":
+                    self.clock.advance(ts_utc)
+                    self._handle_flow(ticker or "SPX", item[4], ts_utc, allow_spot_fill=True)
                 else:
                     sigs = self._on_event_unlocked(
                         EventEnvelope(
@@ -716,7 +746,7 @@ class CoreEngine:
             return
         self._last_spot[norm_ticker] = price
         self._record_open_0930(norm_ticker, event_ts, price)
-        self.bars.on_tick(norm_ticker, event_ts, price, 0)
+        self.bars.on_tick(norm_ticker, event_ts, price, 0, return_copy=False)
         self.vwap.on_index_tick(norm_ticker, event_ts, price)
 
     def _apply_stock_trade_unlocked(
@@ -724,7 +754,7 @@ class CoreEngine:
     ) -> None:
         if not norm_ticker or not (price > 0.0 and math.isfinite(price)):
             return
-        self.bars.on_tick(norm_ticker, event_ts, price, size)
+        self.bars.on_tick(norm_ticker, event_ts, price, size, return_copy=False)
         accepted = self.vwap.on_stock_trade(norm_ticker, event_ts, price, size)
         if accepted or norm_ticker not in self._last_spot:
             self._last_spot[norm_ticker] = price
@@ -795,12 +825,13 @@ class CoreEngine:
         min_dte = _int_or_none(data.get("min_dte"))
         if min_dte != 0:
             return
-        kind = str(data.get("kind") or data.get("record_type") or "order").strip().lower()
+        raw_kind = data.get("kind") or data.get("record_type") or "order"
+        kind = raw_kind if raw_kind == "order" else str(raw_kind).strip().lower()
         if kind != "order":
             return
         min_k = _finite_pos(data.get("min_strike_usd"))
         max_k = _finite_pos(data.get("max_strike_usd"))
-        if min_k is None or max_k is None or not math.isclose(min_k, max_k, abs_tol=1e-6):
+        if min_k is None or max_k is None or (min_k != max_k and not math.isclose(min_k, max_k, abs_tol=1e-6)):
             return
         premium = _finite_pos(data.get("premium_usd"))
         if premium is None or premium < MIN_FLOW_VWAP_PREM_USD:
@@ -809,7 +840,8 @@ class CoreEngine:
         if contracts is None:
             return
 
-        agg_id = str(data.get("aggregate_id") or "").strip()
+        raw_agg = data.get("aggregate_id")
+        agg_id = raw_agg.strip() if type(raw_agg) is str else str(raw_agg or "").strip()
         if agg_id:
             _, dp = self._flow_vwap_differ.diff(
                 agg_id, contracts, premium, event_ts.timestamp()
@@ -824,24 +856,28 @@ class CoreEngine:
         norm_right = right if (right == "C" or right == "P") else right.strip().upper()
         if norm_right not in ("C", "P"):
             return 0.0
-        cached = self._spx_delta_cache.get((round(float(strike), 4), norm_right))
+        k_norm = round(float(strike), 4)
+        cached = self._spx_delta_cache.get((k_norm, norm_right))
         if cached is not None:
             return cached
-        if spot <= 0.0 or strike <= 0.0 or self._flow_event_ts is None:
+        flow_ts = self._flow_event_ts
+        if spot <= 0.0 or strike <= 0.0 or flow_ts is None:
             return 0.0
 
         sigma = self._latest_atm_iv.get("SPX") or DEFAULT_ATM_IV
-        minute_ep = (int(self._flow_event_ts.timestamp()) // 60) * 60
         ctx = self._flow_bsm_ctx
-        if ctx is None or ctx[0] != minute_ep or ctx[1] != sigma:
-            sec_left = _seconds_to_rth_close_at(self._flow_event_ts)
-            tau = tau_years_act365(sec_left)
-            self._flow_bsm_ctx = (minute_ep, sigma, tau)
-            self._flow_bsm_cache.clear()
+        if ctx is not None and ctx[0] <= flow_ts < ctx[1] and ctx[2] == sigma:
+            tau = ctx[3]
         else:
-            tau = ctx[2]
+            minute_ep = (int(flow_ts.timestamp()) // 60) * 60
+            min_start = datetime.fromtimestamp(minute_ep, tz=timezone.utc)
+            min_end = min_start + timedelta(minutes=1)
+            sec_left = _seconds_to_rth_close_at(flow_ts)
+            tau = tau_years_act365(sec_left)
+            self._flow_bsm_ctx = (min_start, min_end, sigma, tau)
+            self._flow_bsm_cache.clear()
 
-        key = (round(spot, 1), round(float(strike), 4), norm_right)
+        key = (round(spot, 1), k_norm, norm_right)
         cached_bsm = self._flow_bsm_cache.get(key)
         if cached_bsm is not None:
             return cached_bsm

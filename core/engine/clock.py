@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 from core.engine.schemas import parse_utc_ts
@@ -24,7 +24,11 @@ class CausalClock:
 
     def advance(self, ts_utc: datetime) -> datetime:
         """Advance clock monotonically; older out-of-order timestamps never rewind it."""
-        ts = parse_utc_ts(ts_utc)
+        ts = (
+            ts_utc
+            if (type(ts_utc) is datetime and ts_utc.tzinfo is timezone.utc)
+            else parse_utc_ts(ts_utc)
+        )
         if self._now_utc is None or ts > self._now_utc:
             self._now_utc = ts
         return self._now_utc

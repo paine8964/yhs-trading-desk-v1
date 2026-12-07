@@ -18,7 +18,12 @@ def _validate_interval(interval_min: int) -> int:
 
 
 def _is_finite_positive(val: float) -> bool:
-    if isinstance(val, bool):
+    t = type(val)
+    if t is float:
+        return val > 0.0 and math.isfinite(val)
+    if t is int:
+        return val > 0
+    if t is bool:
         return False
     try:
         num = float(val)
@@ -27,7 +32,20 @@ def _is_finite_positive(val: float) -> bool:
     return math.isfinite(num) and num > 0.0
 
 
+_MIN_EP_CACHE: tuple[datetime, datetime, int] | None = None
+_NORM_TICKER_CACHE: dict[str, str] = {}
+
+
 def _minute_epoch(ts_utc: datetime) -> int:
+    global _MIN_EP_CACHE
+    if type(ts_utc) is datetime and ts_utc.tzinfo is timezone.utc:
+        c = _MIN_EP_CACHE
+        if c is not None and c[0] <= ts_utc < c[1]:
+            return c[2]
+        ep = (int(ts_utc.timestamp()) // 60) * 60
+        b_start = datetime.fromtimestamp(ep, tz=timezone.utc)
+        _MIN_EP_CACHE = (b_start, b_start + timedelta(minutes=1), ep)
+        return ep
     dt = parse_utc_ts(ts_utc)
     return (int(dt.timestamp()) // 60) * 60
 
@@ -142,10 +160,23 @@ class MultiTfBarAggregator:
             )
 
     def on_tick(
-        self, ticker: str, ts_utc: datetime, price: float, size: int = 0
+        self,
+        ticker: str,
+        ts_utc: datetime,
+        price: float,
+        size: int = 0,
+        return_copy: bool = True,
     ) -> OhlcBar | None:
         """Fold a tick into its UTC 1m bucket; reject non-finite or <= 0 prices."""
-        norm_ticker = ticker.strip().upper() if ticker else ""
+        if not ticker or type(ticker) is not str:
+            norm_ticker = ticker.strip().upper() if ticker else ""
+        else:
+            norm_ticker = _NORM_TICKER_CACHE.get(ticker)
+            if norm_ticker is None:
+                norm_ticker = ticker.strip().upper()
+                if len(_NORM_TICKER_CACHE) >= 1024:
+                    _NORM_TICKER_CACHE.clear()
+                _NORM_TICKER_CACHE[ticker] = norm_ticker
         if not norm_ticker or not _is_finite_positive(price):
             return None
 
@@ -160,7 +191,10 @@ class MultiTfBarAggregator:
 
         minute_ep = _minute_epoch(ts_utc)
         px = float(price)
-        ticker_bars = self._bars_1m.setdefault(norm_ticker, {})
+        ticker_bars = self._bars_1m.get(norm_ticker)
+        if ticker_bars is None:
+            ticker_bars = {}
+            self._bars_1m[norm_ticker] = ticker_bars
         existing = ticker_bars.get(minute_ep)
         if existing is None:
             b_start = datetime.fromtimestamp(minute_ep, tz=timezone.utc)
@@ -182,7 +216,7 @@ class MultiTfBarAggregator:
             existing.close = px
             existing.volume += vol
 
-        return _copy_bar(existing)
+        return _copy_bar(existing) if return_copy else None
 
     def get_bars(self, ticker: str, interval_min: int = 1) -> list[OhlcBar]:
         """Return strictly ascending unique-timestamp bars for ticker at interval_min."""

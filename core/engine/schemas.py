@@ -10,6 +10,9 @@ from typing import Any
 
 def parse_utc_ts(val: Any) -> datetime:
     """Parse an ISO-8601 string, datetime, or numeric epoch (s/ms/us/ns) into UTC datetime."""
+    if type(val) is datetime and val.tzinfo is timezone.utc:
+        return val
+
     if val is None or isinstance(val, bool):
         raise ValueError(f"Invalid timestamp value: {val!r}")
 

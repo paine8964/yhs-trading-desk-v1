@@ -5,7 +5,7 @@ from __future__ import annotations
 import bisect
 import math
 from collections import deque
-from datetime import datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,7 +19,12 @@ MIN_FLOW_PREMIUM_USD = 1000.0
 
 
 def _parse_positive_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
+    t = type(val)
+    if t is float:
+        return val if val > 0.0 and math.isfinite(val) else None
+    if t is int:
+        return float(val) if val > 0 else None
+    if val is None or t is bool:
         return None
     try:
         num = float(val)
@@ -42,15 +47,56 @@ def _parse_nonneg_float(val: Any) -> float | None:
     return num
 
 
+_RTH_BOUNDS_BY_UTC_DATE: dict[tuple[int, int, int], tuple[datetime, datetime] | None] = {}
+_LAST_RTH_RANGE: tuple[datetime, datetime] | None = None
+_MISSING = object()
+
+
 def _is_rth(dt_utc: datetime) -> bool:
-    dt_et = dt_utc.astimezone(ET_ZONE)
-    if dt_et.weekday() >= 5:
+    global _LAST_RTH_RANGE
+    if type(dt_utc) is datetime and dt_utc.tzinfo is timezone.utc:
+        r = _LAST_RTH_RANGE
+        if r is not None and r[0] <= dt_utc < r[1]:
+            return True
+    elif dt_utc.tzinfo is None:
+        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+    else:
+        dt_utc = dt_utc.astimezone(timezone.utc)
+    key = (dt_utc.year, dt_utc.month, dt_utc.day)
+    bounds: Any = _RTH_BOUNDS_BY_UTC_DATE.get(key, _MISSING)
+    if bounds is _MISSING:
+        d_et = date(key[0], key[1], key[2])
+        if d_et.weekday() >= 5:
+            bounds = None
+        else:
+            rth_start = datetime.combine(d_et, RTH_OPEN, tzinfo=ET_ZONE).astimezone(timezone.utc)
+            rth_end = datetime.combine(d_et, RTH_CLOSE, tzinfo=ET_ZONE).astimezone(timezone.utc)
+            bounds = (rth_start, rth_end)
+        if len(_RTH_BOUNDS_BY_UTC_DATE) >= 1024:
+            _RTH_BOUNDS_BY_UTC_DATE.clear()
+        _RTH_BOUNDS_BY_UTC_DATE[key] = bounds
+    if bounds is None:
         return False
-    t_et = dt_et.time()
-    return RTH_OPEN <= t_et < RTH_CLOSE
+    if bounds[0] <= dt_utc < bounds[1]:
+        _LAST_RTH_RANGE = bounds
+        return True
+    return False
+
+
+_MIN_EP_CACHE: tuple[datetime, datetime, int] | None = None
+_NORM_TICKER_CACHE: dict[str, str] = {}
 
 
 def _minute_epoch(dt_utc: datetime) -> int:
+    global _MIN_EP_CACHE
+    if type(dt_utc) is datetime and dt_utc.tzinfo is timezone.utc:
+        c = _MIN_EP_CACHE
+        if c is not None and c[0] <= dt_utc < c[1]:
+            return c[2]
+        ep = (int(dt_utc.timestamp()) // 60) * 60
+        b_start = datetime.fromtimestamp(ep, tz=timezone.utc)
+        _MIN_EP_CACHE = (b_start, b_start + timedelta(minutes=1), ep)
+        return ep
     return (int(dt_utc.timestamp()) // 60) * 60
 
 
@@ -103,6 +149,9 @@ class SpxVwapCalculator:
         self._trade_med_sorted: dict[str, list[float]] = {}
         self._vwap_acc: dict[str, list[float]] = {}
         self._ticker_vwap_1m: dict[str, dict[int, float]] = {}
+        self._ticker_fast: dict[
+            str, tuple[deque[float], list[float], list[float], dict[int, float]]
+        ] = {}
 
         self._spx_last_price: float = 0.0
         self._spy_last_price: float = 0.0
@@ -119,6 +168,7 @@ class SpxVwapCalculator:
         self._trade_med_sorted.clear()
         self._vwap_acc.clear()
         self._ticker_vwap_1m.clear()
+        self._ticker_fast.clear()
         self._spx_last_price = 0.0
         self._spy_last_price = 0.0
         self._spx_spy_ratio_ema = None
@@ -198,23 +248,50 @@ class SpxVwapCalculator:
 
     def on_stock_trade(self, ticker: str, ts_utc: datetime, price: float, size: int) -> bool:
         """Ingest a stock/ETF trade if within RTH and rolling 60-trade median band."""
-        norm_ticker = ticker.strip().upper() if ticker else ""
+        if not ticker or type(ticker) is not str:
+            norm_ticker = ticker.strip().upper() if ticker else ""
+        else:
+            norm_ticker = _NORM_TICKER_CACHE.get(ticker)
+            if norm_ticker is None:
+                norm_ticker = ticker.strip().upper()
+                if len(_NORM_TICKER_CACHE) >= 1024:
+                    _NORM_TICKER_CACHE.clear()
+                _NORM_TICKER_CACHE[ticker] = norm_ticker
         px = _parse_positive_float(price)
         vol = _parse_positive_float(size)
         if not norm_ticker or px is None or vol is None:
             return False
 
-        dt_utc = parse_utc_ts(ts_utc)
+        dt_utc = (
+            ts_utc
+            if (type(ts_utc) is datetime and ts_utc.tzinfo is timezone.utc)
+            else parse_utc_ts(ts_utc)
+        )
         if not _is_rth(dt_utc):
             return False
 
-        win = self._trade_med_win.get(norm_ticker)
-        sbuf = self._trade_med_sorted.get(norm_ticker)
-        if win is None or sbuf is None:
-            win = deque(maxlen=MAX_MEDIAN_WINDOW)
-            sbuf = []
-            self._trade_med_win[norm_ticker] = win
-            self._trade_med_sorted[norm_ticker] = sbuf
+        fast = self._ticker_fast.get(norm_ticker)
+        if fast is None:
+            win = self._trade_med_win.get(norm_ticker)
+            if win is None:
+                win = deque(maxlen=MAX_MEDIAN_WINDOW)
+                self._trade_med_win[norm_ticker] = win
+            sbuf = self._trade_med_sorted.get(norm_ticker)
+            if sbuf is None:
+                sbuf = []
+                self._trade_med_sorted[norm_ticker] = sbuf
+            acc = self._vwap_acc.get(norm_ticker)
+            if acc is None:
+                acc = [0.0, 0.0]
+                self._vwap_acc[norm_ticker] = acc
+            t_map = self._ticker_vwap_1m.get(norm_ticker)
+            if t_map is None:
+                t_map = {}
+                self._ticker_vwap_1m[norm_ticker] = t_map
+            fast = (win, sbuf, acc, t_map)
+            self._ticker_fast[norm_ticker] = fast
+        else:
+            win, sbuf, acc, t_map = fast
 
         n = len(sbuf)
         if n >= 5:
@@ -225,24 +302,28 @@ class SpxVwapCalculator:
 
         if n == MAX_MEDIAN_WINDOW:
             evicted = win[0]
-            sbuf.pop(bisect.bisect_left(sbuf, evicted))
-        win.append(px)
-        bisect.insort(sbuf, px)
-        acc = self._vwap_acc.get(norm_ticker)
-        if acc is None:
-            acc = [0.0, 0.0]
-            self._vwap_acc[norm_ticker] = acc
+            if evicted != px:
+                sbuf.pop(bisect.bisect_left(sbuf, evicted))
+                bisect.insort(sbuf, px)
+            win.append(px)
+        else:
+            win.append(px)
+            bisect.insort(sbuf, px)
         acc[0] += px * vol
         acc[1] += vol
 
         minute_ep = _minute_epoch(dt_utc)
-        self._ticker_vwap_1m.setdefault(norm_ticker, {})[minute_ep] = acc[0] / acc[1]
+        vwap_val = acc[0] / acc[1]
+        t_map[minute_ep] = vwap_val
 
         if norm_ticker == "SPY":
             self._spy_last_price = px
-            if self._spx_spy_ratio_ema is None and self._spx_last_price > 0.0:
-                self._spx_spy_ratio_ema = self._spx_last_price / px
-            self._record_spx_vwap_point(minute_ep)
+            ratio_ema = self._spx_spy_ratio_ema
+            if ratio_ema is None and self._spx_last_price > 0.0:
+                ratio_ema = self._spx_last_price / px
+                self._spx_spy_ratio_ema = ratio_ema
+            if ratio_ema is not None:
+                self._spx_vwap_1m[minute_ep] = vwap_val * ratio_ema
 
         return True
 
