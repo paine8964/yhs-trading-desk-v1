@@ -7,10 +7,10 @@
 
 | ID | 阶段 | 模块名称 | 运行宿主 | Build | Learn | 当前版本 | 关键代码路径 |
 | :--- | :--- | :--- | :--- | :---: | :---: | :--- | :--- |
-| `collector` | Phase 1 | Nightwatch 采集与归档 | Dell 8G | [x] | [ ] | v0.4 | `collector/` |
-| `relay` | Phase 1.5 | 哑管道 Data Hub (Thin Relay) | Dell 8G | [x] | [ ] | v0.1 | `collector/relay.py` |
-| `core` | Phase 2 | 公共数学与期权结构引擎 | Mac 16G | [ ] | [ ] | planned | `core/` |
-| `web` | Phase 3 | 简易 TradingView 看盘终端 | Mac 16G | [ ] | [ ] | planned | `web/` |
+| `collector` | Phase 1 | Nightwatch 采集与归档 | Dell 8G | [x] | [ ] | v0.5 | `collector/` |
+| `relay` | Phase 1.5 | 哑管道 Data Hub (Thin Relay) | Dell 8G | [x] | [ ] | v0.5 | `collector/relay.py` |
+| `core` | Phase 2 | 公共数学与期权结构引擎 | Mac 16G | [x] | [ ] | v1.0 (M1) | `core/` |
+| `web` | Phase 3 | 暗黑三栏 SPX 0DTE 作战室 | Mac 16G | [x] | [ ] | v1.0 (M1) | `web/` |
 | `apps` | Phase 4 | 0DTE 蝴蝶与个股跳板雷达 | Mac 16G | [ ] | [ ] | planned | `apps/` |
 | `intel` | Phase 5A | 低频外部情报采集 (X/官方/日历) | Dell / Mac | [ ] | [ ] | idea | `intel/` |
 | `context_simulator` | Phase 5B | 期权+情报融合 LLM 概率路径沙盘 | Mac 16G | [ ] | [ ] | idea | `apps/context_simulator/` |
@@ -27,10 +27,12 @@
   - `6cbb7d3` 开启 DuckDB 磁盘溢出并新增 `--convert-only` 模式
   - `d0f4463` 3 阶段哈希分桶去重，解决 Dell 8G 内存 `ws_flow` 归档 OOM
   - `v0.4` 升级单层 `session_date` Hive 分区、Parquet V2 + ZSTD + SBBF、复合排序与 `.env` 硬件可移植参数
+  - `402d334` (`v0.5`) 修复 `_meta.next_cursor` 分页，拆分 300s SPX GEX/Heatmap/`SPY` 暗池循环与 60s ATM-first `chain_snapshot` Page-1（`1 unit`）
 - **关联对话**:
   - [00. MCP API Key Strategy Discussion](conversation://90c39a59-5f17-4daf-9843-953e4cdeb8aa)
   - [架构演进、控制塔与 Data Hub 规划](conversation://faba5c09-7d46-47d5-8dc5-28255b68198b)
   - [项目全量扫描与 Parquet V2 归档升级](conversation://4e16f1c6-d76e-44ad-ab40-9720e432ce84)
+  - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
 - **30 秒原理图解**:
   - `DualWsRecorder` 同时占用夜航社 2 条独立 WS（`flow_url` 推大单，`url` 推指数与成交），收到帧后通过 `JsonlAppender` 缓冲追加落盘，零阻塞。
   - `IntradayPoller` 在 ≤45 RPM / ≤3 并发红线下定时拉取 GEX/期权链快照（带 `ETag/304` 省配额）。
@@ -51,9 +53,13 @@
 - **核心目标**: 在 `collector` 旁挂非阻塞内存广播器（`asyncio.Queue` 有界队列），不做任何重计算；下游崩了绝不拖垮 Dell 录盘；Mac 与未来 Mac Mini 通过 `.env` 的 `HUB_URL` 无缝对接。
 - **30 秒原理图解**:
   - `ThinRelayHub` 复用已安装的 `websockets>=13`，在单端口（默认 `0.0.0.0:8765`）同时提供 `WS /relay` 实时流与 `GET /health`、`GET /snapshots`、`GET /today/{stream}` HTTP 接口（**零新增依赖**）。
-  - `ws_recorder.py` 与 `intraday_poller.py` 每次落盘后同步调用 `relay.publish()`（O(1) 非阻塞），将标准 `snake_case` 信封放入每个客户端独立的有界队列；队列满时自动丢弃该客户端最旧帧，绝不反压阻塞上游录盘。
+  - `ws_recorder.py` 与 `intraday_poller.py` 每次落盘后同步调用 `relay.publish()`（O(1) 非阻塞），先按订阅过滤再 `json.dumps()`，附带单调 `seq` 放入独立有界队列，并在 `<2MB` `RelayBootstrapCache` 中做 O(1) 盘中累加，通过 `GET /bootstrap/{ticker}` 与异步 `GET /today/{stream}` 支持盘中秒级热启动。
+- **已完成里程碑**:
+  - `ed287c8` / `b15a15d` (`v0.5`) 预过滤 `publish()`、单调 `seq`、异步 `/today`、`<2MB` `RelayBootstrapCache`（含 30s 活跃 `aggregate_id` LRU 与暗池快照）及 `tools/spike_option_quotes.py`
+  - `e94f54d` 跨分钟小乱序流桶回填与 `/today/{stream}` 日期格式校验
 - **关联对话**:
   - [架构演进、控制塔与 Data Hub 规划](conversation://faba5c09-7d46-47d5-8dc5-28255b68198b)
+  - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
 - **实践自检题（先思考，再展开参考答案核对，答懂后把上方 Learn 改为 `[x]`）**:
   1. 为什么 `relay.publish()` 被设计成同步非阻塞 + 每个客户端独立有界队列（满时丢旧帧），而不是直接 `await ws.send()`？
      - **参考答案**: 如果在 `ws_recorder` 收到行情帧时直接 `await ws.send()`，只要 Mac 端 Wi-Fi 卡顿或策略代码阻塞，就会把 Dell 接收夜航社 WebSocket 的主循环卡死甚至导致心跳超时断线；改成同步 `put_nowait()` + 有界队列丢旧帧，能 100% 保证“录盘优先级 > 下游分发”。
@@ -61,14 +67,41 @@
      - **参考答案**: 一行代码都不用改。只需要把下游 `.env` 里的 `HUB_URL` 从 Dell 局域网 IP（`ws://192.168.x.x:8765/relay`）改成单机回环（`ws://127.0.0.1:8765/relay`）即可无缝切换，且继续保留“重启看板/策略不断流”的隔离优势。
 
 ### `core` — 公共数学与期权结构引擎 (Phase 2)
-- **状态**: Build `[ ]` | Learn `[ ]` | 宿主: `Mac 16G`
-- **数据流向**: `relay` / `Parquet` -> `core` -> `web` / `apps` / `context_simulator`
-- **核心目标**: 1m 重采样 2m/3m/5m/15m、ICT 结构与 Macro 时间窗、二阶 Greeks (Vanna/Charm) 与 Expected Move 硬边界、公共跨平台工具抽离。
+- **状态**: Build `[x]` | Learn `[ ]` | 宿主: `Mac 16G`
+- **数据流向**: `relay` / `Parquet` -> `core (Layer 0 -> Layer 1 零互引 -> Layer 2 Runtime)` -> `web` / `apps` / `context_simulator`
+- **已完成里程碑**:
+  - `0bd4576` Layer-0 契约 `schemas.py`、单调 `CausalClock`、`FlowAggregateDiffer`（10k LRU）与 DuckDB `SessionQualityChecker`
+  - `54be5c0` 参数化 RTH 多周期重采样器（`1m..60m`）与 `SPY` 基差抗毛刺 `SPX VWAP` / `0DTE Flow-VWAP`
+  - `3edf795` / `44efd76` 纯 stdlib ACT/365 解析 1/2/3 阶 BSM、Dealer/Standard OI GEX 融合、坍缩墙防护、5m `STRUCTURAL_SHIFT` 与双 `±1σ`
+  - `c71d814` 参数化 `C净/P净` 滚窗、累计 `NET ASK-BUY BIAS`、0DTE 行权价阶梯、`净Delta` 推力与鲸鱼流
+  - `0965388` / `506ba1c` / `d5e303b` `DarkPoolLevelsEngine`、`PluginRegistry`、`CoreEngine`、`RelayLiveFeed`（`seq`+LRU 衔接）、`ParquetReplayFeed`（`2026-12-04` 25.6 万事件 `6.50s` 回放）与 AST 单向依赖守卫
+- **关联对话**:
+  - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
+- **30 秒原理图解**:
+  - 严格遵守四层单向依赖 DAG：Layer 1 四个独立子域（`market_bars` / `options_math` / `flow_pulse` / `darkpool`）禁止相互 import，仅由 Layer 2 `CoreEngine` 统一编排、注入 `delta_lookup` / `spx_spy_ratio` 并在独立插件命名空间下输出状态快照。
+  - 实盘 `RelayLiveFeed` 与历史 `ParquetReplayFeed` 共用完全一致的 `CoreEngine` 计算管线，所有指标均基于交易所事件时间（UTC -> ET）与 ACT/365 剩余时间计算。
+- **实践自检题（先思考，再展开参考答案核对，答懂后把上方 Learn 改为 `[x]`）**:
+  1. 为什么 `SPX` 的合成 VWAP 和暗池水位都要从 `SPY` 通过 `EMA(SPX/SPY)` 映射，还要加 60 笔滑动中位数 `±0.5%` 过滤？
+     - **参考答案**: 现金指数 `SPX` 本身没有股票成交量和暗池 print，只能借同标的 `SPY` 的 RTH 成交价量与暗池聚簇按实时基差投影；而 `2026-12-04` 实盘归档中 `SPY` 存在 `739.297`（`condition=124`）场外毛刺单，不加 RTH 窗与中位数带过滤会把整天 VWAP 拉偏。
+  2. 为什么要求 Layer-1 四个域模块（`market_bars`、`options_math`、`flow_pulse`、`darkpool`）之间零互引，并专门写 AST 单测强制校验？
+     - **参考答案**: 随着后续细化数学假设或叠加 M2–M5 策略，兄弟模块互相 import 会形成网状耦合，改一个指标引发连锁 Bug；由 Layer-2 `CoreEngine` 通过闭包/参数注入跨模块数据，能保证任意单域可独立测试和替换。
 
-### `web` — 简易 TradingView 看盘终端 (Phase 3)
-- **状态**: Build `[ ]` | Learn `[ ]` | 宿主: `Mac 16G`
-- **数据流向**: `relay` + `core` + `context_simulator` -> `FastAPI + Lightweight-Charts`
-- **核心目标**: 多标的多周期实时看盘（0 额外夜航社配额）、叠加 GEX 墙与 ICT 标记、挂载 `/dev-map` 全局演进视图。
+### `web` — 暗黑三栏 SPX 0DTE 作战室 (Phase 3)
+- **状态**: Build `[x]` | Learn `[ ]` | 宿主: `Mac 16G`
+- **数据流向**: `relay` + `core` -> `FastAPI (<=4Hz WS + 单连接 DuckDB)` -> `Lightweight-Charts v5 + Canvas2D LayerRegistry`
+- **已完成里程碑**:
+  - `b77f0f6` / `acf5e23` FastAPI 服务端（`GET /api/sessions`、`/api/state`、`POST /api/playback`、`WS /ws/stream`、`GET /dev-map`），进程级单 DuckDB 连接共享与 `<= 4 Hz` 合并广播 + 即时 `STRUCTURAL_SHIFT`
+  - `0f13b29` / `5fb5cd0` / `f1f4890` 零构建暗黑三栏终端（本地 vendored `lightweight-charts v5.3.0`、13 开关持久化 `LayerRegistry`、`ISeriesPrimitive` Canvas2D GEX/暗池/低干扰 `±1σ` 背景锥、左轴联合锁定 `C净/P净` 虚线、同步底部 `NET ASK-BUY BIAS` 副图、行权价阶梯与鲸鱼流）
+- **关联对话**:
+  - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
+- **30 秒原理图解**:
+  - 后端 `WarRoomController` 用 250ms 合并推送把高倍回放（`60x`）压到 `<= 4 Hz` 防止浏览器掉帧，同时对 `STRUCTURAL_SHIFT` 事件立即直推；客户端切换周期/窗宽时直接发 WS `subscribe` 消息热切换，无需断连重连。
+  - 前端零 Node/打包器依赖，每层图形独立为 `ISeriesPrimitive` 或 `LineSeries` 接入 `LayerRegistry`，K 线倒计时用服务端 `clock_epoch_ms` + `performance.now()` 相对增量推进，完全免疫 Mac 本地时钟偏差。
+- **实践自检题（先思考，再展开参考答案核对，答懂后把上方 Learn 改为 `[x]`）**:
+  1. 为什么前端关闭 `C净 虚线` 或 `P净 虚线` 其中一条时，左 Y 轴刻度不会重新伸缩跳动？
+     - **参考答案**: `web/static/js/primitives/bands_vwap.js` 为 `cNetSeries` 和 `pNetSeries` 绑定了共享的 `autoscaleInfoProvider`（`_combinedCpAutoscaleInfo`），无论单开还是双开，左轴始终按当前可见区间内 `C净 ∪ P净` 的联合极值定标，从而保持视觉基准稳定。
+  2. 为什么 `web/server.py` 要把 `SessionQualityChecker` 和 `ParquetReplayFeed` 统一到同一个 DuckDB 连接和 `RLock` 下？
+     - **参考答案**: 两者默认都会各自申请 `memory_limit='8GB'` 的内存 DuckDB 实例；在 16G Mac 上若同时打开多个连接容易触发内存争抢，统一为 `WarRoomController` 持有的单连接 + `RLock` 既严守单进程单 DuckDB 铁律，又在 `lifespan` 关闭时干净回收资源。
 
 ### `apps` — 0DTE 蝴蝶与个股跳板雷达 (Phase 4)
 - **状态**: Build `[ ]` | Learn `[ ]` | 宿主: `Mac 16G`
