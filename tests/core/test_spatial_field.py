@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -793,3 +795,60 @@ async def test_relay_live_feed_capabilities_and_pro_plus_snapshot_warmup_toleran
         finally:
             stop_b.set()
             await asyncio.wait_for(task_b, timeout=2.0)
+
+
+def _resolve_real_archive_root(session_date: str) -> Path | None:
+    """Locate data_lake/archive containing `session_date`, supporting linked git worktrees."""
+    candidates: list[Path] = [Path("data_lake/archive")]
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates.append(repo_root / "data_lake" / "archive")
+    try:
+        raw_common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=repo_root,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if raw_common:
+            common_path = Path(raw_common)
+            if not common_path.is_absolute():
+                common_path = (repo_root / common_path).resolve()
+            else:
+                common_path = common_path.resolve()
+            candidates.append(common_path.parent / "data_lake" / "archive")
+    except (OSError, subprocess.CalledProcessError):
+        pass
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        resolved = cand.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if (resolved / "ws_index_price" / f"session_date={session_date}").exists():
+            return resolved
+    return None
+
+
+def test_real_archive_2026_12_07_spatial_replay_zero_negative_density() -> None:
+    archive_root = _resolve_real_archive_root("2026-12-07")
+    if archive_root is None:
+        pytest.skip("Local 2026-12-07 archive not present")
+
+    from tools.build_spatial_report import render_spatial_report_html, run_spatial_replay
+
+    report_data = run_spatial_replay(archive_root, "2026-12-07", ticker="SPX", track_mode="auto")
+    metrics = report_data["metrics"]
+
+    assert len(report_data["slices"]) >= 350
+    assert metrics["negative_pdf_frames"] == 0
+    assert metrics["pava_bl_ratio"] is not None
+    assert metrics["pava_bl_ratio"] >= 0.90
+    assert metrics["replay_elapsed_sec"] < 45.0
+
+    html = render_spatial_report_html(report_data)
+    assert "<!DOCTYPE html>" in html
+    assert "spatial_field_report.v1" in html
+    assert "2026-12-07" in html
+    assert not re.search(r"<(?:script|link)\b[^>]+https?://", html, flags=re.IGNORECASE)
+

@@ -9,7 +9,7 @@
 | :--- | :--- | :--- | :--- | :---: | :---: | :--- | :--- |
 | `collector` | Phase 1 | Nightwatch 采集与归档 | Dell 8G | [x] | [ ] | v0.6 | `collector/` |
 | `relay` | Phase 1.5 | 哑管道 Data Hub (Thin Relay) | Dell 8G | [x] | [ ] | v0.6 | `collector/relay.py` |
-| `core` | Phase 2 | 公共数学与期权结构引擎 | Mac 16G | [x] | [ ] | v1.0 (M1) | `core/` |
+| `core` | Phase 2 | 公共数学与期权结构引擎 | Mac 16G | [x] | [ ] | v1.1 (Spatial Field v1) | `core/` |
 | `web` | Phase 3 | 暗黑三栏 SPX 0DTE 作战室 | Mac 16G | [x] | [ ] | v1.0 (M1) | `web/` |
 | `apps` | Phase 4 | 0DTE 蝴蝶与个股跳板雷达 | Mac 16G | [ ] | [ ] | planned | `apps/` |
 | `intel` | Phase 5A | 低频外部情报采集 (X/官方/日历) | Dell / Mac | [ ] | [ ] | idea | `intel/` |
@@ -87,16 +87,30 @@
   - `3edf795` / `44efd76` 纯 stdlib ACT/365 解析 1/2/3 阶 BSM、Dealer/Standard OI GEX 融合、坍缩墙防护、5m `STRUCTURAL_SHIFT` 与双 `±1σ`
   - `c71d814` 参数化 `C净/P净` 滚窗、累计 `NET ASK-BUY BIAS`、0DTE 行权价阶梯、`净Delta` 推力与鲸鱼流
   - `0965388` / `506ba1c` / `d5e303b` `DarkPoolLevelsEngine`、`PluginRegistry`、`CoreEngine`、`RelayLiveFeed`（`seq`+LRU 衔接）、`ParquetReplayFeed`（`2026-12-04` 25.6 万事件 `6.50s` 回放）与 AST 单向依赖守卫
+  - `36463e6` / `d56ef34` / `1d18632` / `0b94e4d` / `2e853e1` / `a3d6a1d` (`v1.1` **空间势能场 v1** — Build `[x]` | Learn `[ ]`) 纯 stdlib 加权 PAVA 保凸 Breeden-Litzenberger RND 非对称概率锥、双轨量纲隔离 `HybridGexEngine`（Surface 重估 + O(1) `ws_flow` 流桶 + Orb 权威轨 + $\partial_t G$）、`SpatialFieldEngine` (`spatial_field.v1`)、Pro+ 双轨 `CoreEngine`/`Feeds` 路由与零 CDN 离线诊断报告 `tools/build_spatial_report.py`
 - **关联对话**:
   - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
+  - [空间势能场 v1 架构设计与落地 (core v1.1)](conversation://bad94850-bf6c-454c-a7dc-c53ab4aef438)
 - **30 秒原理图解**:
-  - 严格遵守四层单向依赖 DAG：Layer 1 四个独立子域（`market_bars` / `options_math` / `flow_pulse` / `darkpool`）禁止相互 import，仅由 Layer 2 `CoreEngine` 统一编排、注入 `delta_lookup` / `spx_spy_ratio` 并在独立插件命名空间下输出状态快照。
+  - 严格遵守四层单向依赖 DAG：Layer 1 四个独立子域（`market_bars` / `options_math` / `flow_pulse` / `darkpool`）禁止相互 import，仅由 Layer 2 `CoreEngine` 统一编排、注入 `delta_lookup` / `spx_spy_ratio` / `darkpool_levels` 并在独立插件命名空间下输出状态快照。
   - 实盘 `RelayLiveFeed` 与历史 `ParquetReplayFeed` 共用完全一致的 `CoreEngine` 计算管线，所有指标均基于交易所事件时间（UTC -> ET）与 ACT/365 剩余时间计算。
+  - **v1.1 空间势能场架构**:
+    ```text
+    Pro / Pro+ Heatmap + Orb + 0DTE ws_flow ──► HybridGexEngine (Surface $10^9 隔离重估 + O(1) 流桶 | Orb $10^7 权威位 + ∂_t G)
+                                                                │
+    60s 0DTE chain_snapshot ──► RndConeTracker (加权 PAVA 保凸 BL-RND + τ<5m BSM 回退) ──► SpatialFieldEngine (spatial_field.v1)
+                                                                                                    │
+                                                                             CoreEngine (默认保留 M1 6 键) / tools/build_spatial_report.py
+    ```
 - **实践自检题（先思考，再展开参考答案核对，答懂后把上方 Learn 改为 `[x]`）**:
   1. 为什么 `SPX` 的合成 VWAP 和暗池水位都要从 `SPY` 通过 `EMA(SPX/SPY)` 映射，还要加 60 笔滑动中位数 `±0.5%` 过滤？
      - **参考答案**: 现金指数 `SPX` 本身没有股票成交量和暗池 print，只能借同标的 `SPY` 的 RTH 成交价量与暗池聚簇按实时基差投影；而 `2026-12-04` 实盘归档中 `SPY` 存在 `739.297`（`condition=124`）场外毛刺单，不加 RTH 窗与中位数带过滤会把整天 VWAP 拉偏。
   2. 为什么要求 Layer-1 四个域模块（`market_bars`、`options_math`、`flow_pulse`、`darkpool`）之间零互引，并专门写 AST 单测强制校验？
      - **参考答案**: 随着后续细化数学假设或叠加 M2–M5 策略，兄弟模块互相 import 会形成网状耦合，改一个指标引发连锁 Bug；由 Layer-2 `CoreEngine` 通过闭包/参数注入跨模块数据，能保证任意单域可独立测试和替换。
+  3. 为什么 `HybridGexEngine` 要把 `dealer_heatmap`（Surface Track）与 `dealer_gex`（Orb Authority Track）彻底隔离，严禁把 Orb 数值直接减或覆写到 Heatmap 曲面上？
+     - **参考答案**: `2026-12-04` 与 `2026-12-07` 实盘归档证实 `dealer_heatmap` 是 `$10^9` 级别的 per-1%-move 美元 Gamma，而 `dealer_gex` 是 `$10^6–$10^7` 级别的 Orb 日内模型且同秒可与 Heatmap 符号相反；两者量纲与口径不同，隔离为双轨并在异号时显式输出 `model_divergence`，才能兼顾同量纲实时流修正与 60s 权威墙位跟踪。
+  4. 为什么 `RndConeTracker` 在做 Breeden-Litzenberger 二阶差分前要加权 PAVA 保序投影，且在尾盘 $\tau < 5\text{ min}$ 显式回退 BSM？
+     - **参考答案**: 实盘 0DTE 盘口买卖价差与跳价会破坏期权价格曲线的离散凸性，直接二阶差分极易产生负概率密度或分位数逆序；加权 PAVA 在 $O(N)$ 纯 stdlib 内强制离散斜率单调，保证严格非负密度与单调分位数，而尾盘 $\tau < 5\text{ min}$ 有效 OTM 行权价急剧萎缩，显式回退 BSM 可避免数值尖刺或崩溃。
 
 ### `web` — 暗黑三栏 SPX 0DTE 作战室 (Phase 3)
 - **状态**: Build `[x]` | Learn `[ ]` | 宿主: `Mac 16G`
