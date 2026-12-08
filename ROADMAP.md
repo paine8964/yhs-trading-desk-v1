@@ -7,8 +7,8 @@
 
 | ID | 阶段 | 模块名称 | 运行宿主 | Build | Learn | 当前版本 | 关键代码路径 |
 | :--- | :--- | :--- | :--- | :---: | :---: | :--- | :--- |
-| `collector` | Phase 1 | Nightwatch 采集与归档 | Dell 8G | [x] | [ ] | v0.5 | `collector/` |
-| `relay` | Phase 1.5 | 哑管道 Data Hub (Thin Relay) | Dell 8G | [x] | [ ] | v0.5 | `collector/relay.py` |
+| `collector` | Phase 1 | Nightwatch 采集与归档 | Dell 8G | [x] | [ ] | v0.6 | `collector/` |
+| `relay` | Phase 1.5 | 哑管道 Data Hub (Thin Relay) | Dell 8G | [x] | [ ] | v0.6 | `collector/relay.py` |
 | `core` | Phase 2 | 公共数学与期权结构引擎 | Mac 16G | [x] | [ ] | v1.0 (M1) | `core/` |
 | `web` | Phase 3 | 暗黑三栏 SPX 0DTE 作战室 | Mac 16G | [x] | [ ] | v1.0 (M1) | `web/` |
 | `apps` | Phase 4 | 0DTE 蝴蝶与个股跳板雷达 | Mac 16G | [ ] | [ ] | planned | `apps/` |
@@ -28,15 +28,17 @@
   - `d0f4463` 3 阶段哈希分桶去重，解决 Dell 8G 内存 `ws_flow` 归档 OOM
   - `v0.4` 升级单层 `session_date` Hive 分区、Parquet V2 + ZSTD + SBBF、复合排序与 `.env` 硬件可移植参数
   - `402d334` (`v0.5`) 修复 `_meta.next_cursor` 分页，拆分 300s SPX GEX/Heatmap/`SPY` 暗池循环与 60s ATM-first `chain_snapshot` Page-1（`1 unit`）
+  - `1412b28` / `44aae30` / `952afb3` / `34ae4d2` (`v0.6`) 新增隔离 `ProPlusPoller`（`SPX,TSLA` 智能 0DTE 门控、`15,000` 配额熔断、`402/403` 独立自停）、`EodArchiver` 1m `dealer_gex_history_1m` 回补与嵌套 Heatmap Parquet V2 归档
 - **关联对话**:
   - [00. MCP API Key Strategy Discussion](conversation://90c39a59-5f17-4daf-9843-953e4cdeb8aa)
   - [架构演进、控制塔与 Data Hub 规划](conversation://faba5c09-7d46-47d5-8dc5-28255b68198b)
   - [项目全量扫描与 Parquet V2 归档升级](conversation://4e16f1c6-d76e-44ad-ab40-9720e432ce84)
   - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
+  - [Data Hub Pro+ 双轨隔离升级 (v0.6)](conversation://bad94850-bf6c-454c-a7dc-c53ab4aef438)
 - **30 秒原理图解**:
   - `DualWsRecorder` 同时占用夜航社 2 条独立 WS（`flow_url` 推大单，`url` 推指数与成交），收到帧后通过 `JsonlAppender` 缓冲追加落盘，零阻塞。
-  - `IntradayPoller` 在 ≤45 RPM / ≤3 并发红线下定时拉取 GEX/期权链快照（带 `ETag/304` 省配额）。
-  - 收盘后 `EodArchiver` 用 DuckDB 流式分桶去重转压缩 Parquet，原子重命名同步至 Google Drive。
+  - `IntradayPoller` 在 ≤45 RPM / ≤3 并发红线下定时拉取 Pro 快照；旁路 `ProPlusPoller` 独立采集 `dealer-gex/live` 与 `heatmap/live(gex/vex)`，结合当日 `expirations` 跳过非 0DTE 日 `TSLA` 轮询，并在配额 `<15,000` 或 `402/403` 时独立熔断不连累主链。
+  - 收盘后 `EodArchiver` 用 DuckDB 流式分桶去重转压缩 Parquet V2（含 1m 官方 Dealer GEX 真值与嵌套二维矩阵），原子重命名同步至 Google Drive。
 - **实践自检题（先思考，再展开参考答案核对，答懂后把上方 Learn 改为 `[x]`）**:
   1. 为什么盘中只追加写 `.jsonl` 而不直接写 `.parquet`？
      - **参考答案**: Parquet 是列式压缩格式，不支持高并发逐条安全追加（中途断电/崩溃会毁掉整个文件）；盘中用 `collector/storage.py` 的 `JsonlAppender` 按行缓冲追加 `.jsonl` 既防崩溃又不占内存，收盘后再由 `eod_archiver.py` 批量转为高压缩 `.parquet`。
@@ -46,25 +48,35 @@
      - **参考答案**: Dell 仅 8G 内存（Windows 自身占约 4G），盘中 `ws_flow.jsonl` 按 `aggregate_id` 会反复推送订单更新；直接全表全局 `ROW_NUMBER()` 去重会打爆内存触发 OOM，改成按哈希分桶写临时文件再逐桶去重（commit `d0f4463`），能把内存峰值稳稳压在安全线内。
   4. 为什么归档目录只按 `session_date` 做单层 Hive 分区，而不按 `(session_date, ticker)` 建两层子目录？
      - **参考答案**: 按标的再拆目录会在几个月内产生数万个碎片小文件，拖垮文件系统元数据遍历与云盘同步；只按交易日做单层分区，再在单个 Parquet V2 文件内按 `(ticker, ..., ts)` 物理排序并开启 Zone Map + SBBF Bloom Filter，既避免小文件灾难，又能跳过 90%+ 无关 Row Group。
+  5. 为什么 `ProPlusPoller` 要等首轮 `heatmap_live(gex)` 返回 `expirations` 后再决定是否对 `TSLA` 发 `dealer-gex/live` 请求？
+     - **参考答案**: `TSLA` 仅在周一/周三/周五（1/3/5）等特定到期日有 0DTE；通过从 `heatmap_live(gex)` 直接读取当日期权到期集合（缺省回退 `expiry_breakdown` 与当日 404 缓存），周二/周四对 `TSLA` 发出 **0 次**无效 `dealer-gex/live` 与 `history-1m` 请求，既省配额又自动适配交易所新增到期日。
+  6. 当 `PRO_PLUS_MODE=auto` 且未来 Pro+ 临时开放期结束（接口返回 `402/403`）或月配额余量跌破 `15,000` 时，为什么不会拖垮现有 `IntradayPoller`？
+     - **参考答案**: `ProPlusPoller` 是与 `IntradayPoller` 并行的独立协程，写独立 JSONL 与 Hive 表；配额低于 `PRO_PLUS_MIN_QUOTA_RESERVE` 时仅触发 `paused_quota` 暂停 Pro+ 循环，遇 `402/403` 时单通道标记 `tier_unavailable` 并优雅退出，完全不阻塞 Pro 快照、WS 录制与 MCP 查数。
 
 ### `relay` — 哑管道 Data Hub (Phase 1.5)
 - **状态**: Build `[x]` | Learn `[ ]` | 宿主: `Dell 8G`
 - **数据流向**: `collector` -> `relay (单端口 WS/HTTP 局域网广播)` -> `core` / `web` / `apps`
 - **核心目标**: 在 `collector` 旁挂非阻塞内存广播器（`asyncio.Queue` 有界队列），不做任何重计算；下游崩了绝不拖垮 Dell 录盘；Mac 与未来 Mac Mini 通过 `.env` 的 `HUB_URL` 无缝对接。
 - **30 秒原理图解**:
-  - `ThinRelayHub` 复用已安装的 `websockets>=13`，在单端口（默认 `0.0.0.0:8765`）同时提供 `WS /relay` 实时流与 `GET /health`、`GET /snapshots`、`GET /today/{stream}` HTTP 接口（**零新增依赖**）。
-  - `ws_recorder.py` 与 `intraday_poller.py` 每次落盘后同步调用 `relay.publish()`（O(1) 非阻塞），先按订阅过滤再 `json.dumps()`，附带单调 `seq` 放入独立有界队列，并在 `<2MB` `RelayBootstrapCache` 中做 O(1) 盘中累加，通过 `GET /bootstrap/{ticker}` 与异步 `GET /today/{stream}` 支持盘中秒级热启动。
+  - `ThinRelayHub` 复用已安装的 `websockets>=13`，在单端口（默认 `0.0.0.0:8765`）同时提供 `WS /relay` 实时流与 `GET /health`、`GET /snapshots`、`GET /capabilities`、`GET /today/{stream}` HTTP 接口（**零新增依赖**）。
+  - `ws_recorder.py`、`intraday_poller.py` 与 `pro_plus_poller.py` 每次落盘后同步调用 `relay.publish()`（O(1) 非阻塞），先按订阅过滤再 `json.dumps()`；Pro+ 全矩阵快照（`dealer_gex_live`、`dealer_heatmap_live_gex`、`dealer_heatmap_live_vex`）仅保留最新 1 帧于 `_latest_snapshots`，不进入 `<2MB` `RelayBootstrapCache`。
 - **已完成里程碑**:
   - `ed287c8` / `b15a15d` (`v0.5`) 预过滤 `publish()`、单调 `seq`、异步 `/today`、`<2MB` `RelayBootstrapCache`（含 30s 活跃 `aggregate_id` LRU 与暗池快照）及 `tools/spike_option_quotes.py`
   - `e94f54d` 跨分钟小乱序流桶回填与 `/today/{stream}` 日期格式校验
+  - `4e1088a` (`v0.6`) 隔离注册 3 个 Pro+ 快照频道与 4 张 `/today` 白名单流，新增 `GET /capabilities` 契约聚合账号配额、实时通道枚举与当日 0DTE 资格
 - **关联对话**:
   - [架构演进、控制塔与 Data Hub 规划](conversation://faba5c09-7d46-47d5-8dc5-28255b68198b)
   - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
+  - [Data Hub Pro+ 双轨隔离升级 (v0.6)](conversation://bad94850-bf6c-454c-a7dc-c53ab4aef438)
 - **实践自检题（先思考，再展开参考答案核对，答懂后把上方 Learn 改为 `[x]`）**:
   1. 为什么 `relay.publish()` 被设计成同步非阻塞 + 每个客户端独立有界队列（满时丢旧帧），而不是直接 `await ws.send()`？
      - **参考答案**: 如果在 `ws_recorder` 收到行情帧时直接 `await ws.send()`，只要 Mac 端 Wi-Fi 卡顿或策略代码阻塞，就会把 Dell 接收夜航社 WebSocket 的主循环卡死甚至导致心跳超时断线；改成同步 `put_nowait()` + 有界队列丢旧帧，能 100% 保证“录盘优先级 > 下游分发”。
   2. 以后把整套系统迁到单机高配 Mac Mini 时，`collector/relay.py` 和下游客户端需要改代码吗？
      - **参考答案**: 一行代码都不用改。只需要把下游 `.env` 里的 `HUB_URL` 从 Dell 局域网 IP（`ws://192.168.x.x:8765/relay`）改成单机回环（`ws://127.0.0.1:8765/relay`）即可无缝切换，且继续保留“重启看板/策略不断流”的隔离优势。
+  3. 为什么新增 `dealer_heatmap_live_gex` 与 `dealer_heatmap_live_vex` 后，`RelayBootstrapCache` 明确不缓存它们的历史帧也不塞进 `GET /bootstrap/{ticker}`？
+     - **参考答案**: 全期限三维 Heatmap 矩阵体积远大于 0DTE 聚合快照，若写入 `RelayBootstrapCache` 会击穿 Dell `<2MB` 内存预算并拖慢 Mac 重连热启动；将其隔离在 `ThinRelayHub._latest_snapshots`（每标仅保留最新 1 帧）和独立 WS 频道，既保住 `<2MB` 红线，又能让新客户端通过 `/snapshots` 按需获取。
+  4. `GET /capabilities` 契约对下游 `core` 与 `web` 双轨切换有什么作用？
+     - **参考答案**: 下游可零配额实时读取账号 `monthly_remaining`、`is_unlimited`、4 通道枚举状态（`active`/`paused_quota`/`tier_unavailable`/`disabled`）及 `today_0dte_eligible`，从而自动决定展示 `Pro+` 徽章还是无缝降级回 `Pro` 轨道，无需硬编码或人工改配置。
 
 ### `core` — 公共数学与期权结构引擎 (Phase 2)
 - **状态**: Build `[x]` | Learn `[ ]` | 宿主: `Mac 16G`
