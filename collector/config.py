@@ -21,6 +21,7 @@ EOD_ARCHIVE_TIME = time(16, 20)
 DEFAULT_INDEX_TICKERS = ("SPX", "VIX")
 DEFAULT_STOCK_TICKERS = ("TSLA", "MU", "BE", "SPY", "QQQ", "DIA", "IWM")
 DEFAULT_POLL_EQUITY_TICKERS = ("TSLA", "MU", "BE")
+DEFAULT_PRO_PLUS_TICKERS = ("SPX", "TSLA")
 
 
 def _parse_ticker_list(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -102,6 +103,14 @@ class CollectorConfig:
     api_base_url: str = "https://api.yehangshe.com"
     default_ws_url: str = "wss://stream.yehangshe.com/v1/stream"
     default_flow_ws_url: str = "wss://stream.yehangshe.com/v1/flow/stream"
+    pro_plus_mode: str = "auto"
+    pro_plus_tickers: tuple[str, ...] = DEFAULT_PRO_PLUS_TICKERS
+    pro_plus_gex_live_interval_sec: int = 60
+    pro_plus_heatmap_gex_interval_sec: int = 300
+    pro_plus_heatmap_vex_interval_sec: int = 600
+    pro_plus_min_quota_reserve: int = 15000
+    pro_plus_eod_history_1m_enabled: bool = True
+    pro_plus_eod_history_1m_tickers: tuple[str, ...] = DEFAULT_PRO_PLUS_TICKERS
 
     @property
     def all_tickers(self) -> tuple[str, ...]:
@@ -213,6 +222,10 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
     if spx_chain_source not in ("chain_snapshot", "chain_greeks"):
         spx_chain_source = "chain_snapshot"
 
+    pro_plus_mode = os.getenv("PRO_PLUS_MODE", "auto").strip().lower()
+    if pro_plus_mode not in ("auto", "true", "false"):
+        pro_plus_mode = "auto"
+
     return CollectorConfig(
         ws_api_key=ws_key,
         rest_api_key=rest_key,
@@ -255,6 +268,28 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
             _parse_int(os.getenv("PARQUET_COMPRESSION_LEVEL"), 3, 1), 22
         ),
         parquet_flow_buckets=_parse_int(os.getenv("PARQUET_FLOW_BUCKETS"), 8, 1),
+        pro_plus_mode=pro_plus_mode,
+        pro_plus_tickers=_parse_ticker_list(
+            os.getenv("PRO_PLUS_TICKERS"), DEFAULT_PRO_PLUS_TICKERS
+        ),
+        pro_plus_gex_live_interval_sec=_parse_int(
+            os.getenv("PRO_PLUS_GEX_LIVE_INTERVAL_SEC"), 60, 10
+        ),
+        pro_plus_heatmap_gex_interval_sec=_parse_int(
+            os.getenv("PRO_PLUS_HEATMAP_GEX_INTERVAL_SEC"), 300, 60
+        ),
+        pro_plus_heatmap_vex_interval_sec=_parse_int(
+            os.getenv("PRO_PLUS_HEATMAP_VEX_INTERVAL_SEC"), 600, 60
+        ),
+        pro_plus_min_quota_reserve=_parse_int(
+            os.getenv("PRO_PLUS_MIN_QUOTA_RESERVE"), 15000, 0
+        ),
+        pro_plus_eod_history_1m_enabled=_parse_bool(
+            os.getenv("PRO_PLUS_EOD_HISTORY_1M_ENABLED"), True
+        ),
+        pro_plus_eod_history_1m_tickers=_parse_ticker_list(
+            os.getenv("PRO_PLUS_EOD_HISTORY_1M_TICKERS"), DEFAULT_PRO_PLUS_TICKERS
+        ),
     )
 
 
