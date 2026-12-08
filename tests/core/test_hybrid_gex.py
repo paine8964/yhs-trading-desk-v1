@@ -629,3 +629,176 @@ def test_put_wall_erosion_and_reinforcing_flags() -> None:
     assert s2 is not None
     assert "put_wall_reinforcing" in s2.wall_erosion_flags
 
+
+def test_cold_start_empty_frames_and_staggered_heatmap_orb_dg_dt() -> None:
+    """Cold-start empty/Orb-only frames must not create bogus dg/dt spikes; staggered Heatmap/Orb timestamps preserve orb dg/dt."""
+    engine = HybridGexEngine()
+    spot = 7280.0
+
+    # 1. Cold start: opening index tick + materialize (empty surface & no Orb) followed by Orb-only frame
+    t_open = _utc(14, 30, 0)
+    engine.on_index_tick("SPX", t_open, spot)
+    s_empty = engine.materialize("SPX", as_of_utc=t_open, spot=spot)
+    assert s_empty is not None
+    assert s_empty.hybrid_profile == {}
+    assert s_empty.dg_dt_60s == {}
+    assert s_empty.wall_erosion_flags == []
+
+    t_orb_only = _utc(14, 30, 10)
+    engine.on_dealer_gex(
+        _make_orb(ts=t_orb_only, spot=spot, total_gex_usd=40_000_000.0, call_wall=7310.0, put_wall=7250.0, gamma_flip=7265.0)
+    )
+    engine.materialize("SPX", as_of_utc=t_orb_only, spot=spot)
+
+    # First real Heatmap arrives 60s later: must NOT diff $10^9 surface against {} warmup/Orb-only frames
+    t_first_hm = _utc(14, 31, 10)
+    engine.on_dealer_heatmap(
+        _make_heatmap(ts=t_first_hm, spot=spot, today_cells={7250.0: -150_000_000.0, 7310.0: 400_000_000.0})
+    )
+    engine.on_dealer_gex(
+        _make_orb(ts=t_first_hm, spot=spot, total_gex_usd=28_000_000.0, call_wall=7310.0, put_wall=7250.0, gamma_flip=7268.0)
+    )
+    s_first_hm = engine.materialize("SPX", as_of_utc=t_first_hm, spot=spot)
+    assert s_first_hm is not None
+    assert s_first_hm.dg_dt_60s == {}
+    assert s_first_hm.total_gex_dg_dt_60s is None
+    assert s_first_hm.wall_erosion_flags == []
+    # Orb dg/dt IS independently computed from t_orb_only -> t_first_hm (-12M / 1.0 min)
+    assert s_first_hm.orb_total_gex_dg_dt_60s == pytest.approx(-12_000_000.0, rel=1e-4)
+
+    # 2. Staggered Heatmap (t0) and Orb (t0 + 2s) timestamps: at t0 + 60s both surface and orb dg/dt stay populated
+    eng_stag = HybridGexEngine()
+    t0 = _utc(15, 0, 0)
+    t0_orb = _utc(15, 0, 2)
+    t60 = _utc(15, 1, 0)
+
+    eng_stag.on_dealer_heatmap(_make_heatmap(ts=t0, spot=spot, today_cells={7250.0: -100_000_000.0, 7310.0: 400_000_000.0}))
+    eng_stag.on_dealer_gex(_make_orb(ts=t0_orb, spot=spot, total_gex_usd=50_000_000.0, call_wall=7310.0, put_wall=7250.0, gamma_flip=7260.0))
+
+    eng_stag.on_dealer_heatmap(_make_heatmap(ts=t60, spot=spot, today_cells={7250.0: -100_000_000.0, 7310.0: 360_000_000.0}))
+    eng_stag.on_dealer_gex(_make_orb(ts=t60, spot=spot, total_gex_usd=38_400_000.0, call_wall=7310.0, put_wall=7250.0, gamma_flip=7262.0))
+    s_stag = eng_stag.materialize("SPX", as_of_utc=t60, spot=spot)
+    assert s_stag is not None
+    assert s_stag.total_gex_dg_dt_60s == pytest.approx(-40_000_000.0, rel=1e-4)
+    # (38.4M - 50.0M) / (58 / 60) = -12.0M / min
+    assert s_stag.orb_total_gex_dg_dt_60s == pytest.approx(-12_000_000.0, rel=1e-4)
+
+
+def test_capabilities_control_auto_track_fallback_and_property() -> None:
+    """In auto mode, unavailable Pro+ channels in /capabilities force fallback to Pro and expose capabilities property."""
+    engine = HybridGexEngine(track_mode="auto", pro_plus_stale_sec=600.0)
+    t0 = _utc(15, 0, 0)
+    spot = 7280.0
+
+    assert engine.capabilities == {
+        "dealer_gex_live": "unknown",
+        "dealer_heatmap_live_gex": "unknown",
+        "dealer_heatmap_live_vex": "unknown",
+    }
+
+    engine.on_dealer_heatmap(_make_heatmap(ts=t0, spot=spot, today_cells={7250.0: -100_000_000.0, 7310.0: 200_000_000.0}))
+    engine.on_dealer_gex(_make_orb(ts=t0, spot=spot, total_gex_usd=10_000_000.0, call_wall=7310.0, put_wall=7250.0, gamma_flip=7270.0))
+    engine.on_dealer_heatmap_live_gex(_make_heatmap(ts=t0, spot=spot, today_cells={7250.0: -150_000_000.0, 7310.0: 450_000_000.0}))
+    engine.on_dealer_gex_live(_make_orb(ts=t0, spot=spot, total_gex_usd=25_000_000.0, call_wall=7315.0, put_wall=7245.0, gamma_flip=7272.0))
+
+    # Active / unknown -> fresh Pro+ preferred
+    s_pp = engine.materialize("SPX", as_of_utc=t0 + timedelta(seconds=30), spot=spot)
+    assert s_pp is not None
+    assert s_pp.active_track == "pro_plus"
+    assert s_pp.anchor_source == "pro_plus_heatmap"
+    assert s_pp.orb_source == "pro_plus_gex"
+
+    # Marking Pro+ channels paused_quota / disabled forces fallback to Pro even while Pro+ anchors are fresh
+    engine.on_capabilities(
+        {
+            "pro_plus": {
+                "channels": {
+                    "dealer_gex_live": "paused_quota",
+                    "dealer_heatmap_live_gex": "disabled",
+                }
+            }
+        }
+    )
+    assert engine.capabilities["dealer_gex_live"] == "paused_quota"
+    assert engine.capabilities["dealer_heatmap_live_gex"] == "disabled"
+
+    s_fallback = engine.materialize("SPX", as_of_utc=t0 + timedelta(seconds=60), spot=spot)
+    assert s_fallback is not None
+    assert s_fallback.active_track == "pro"
+    assert s_fallback.anchor_source == "pro_heatmap"
+    assert s_fallback.orb_source == "pro_gex"
+    assert sum(s_fallback.anchor_profile.values()) == pytest.approx(100_000_000.0)
+    assert s_fallback.orb_total_gex_usd == pytest.approx(10_000_000.0)
+
+    # Re-activating dealer_gex_live restores Pro+ Orb while keeping Surface on Pro
+    engine.on_capabilities({"channels": {"dealer_gex_live": "active"}})
+    s_mixed = engine.materialize("SPX", as_of_utc=t0 + timedelta(seconds=90), spot=spot)
+    assert s_mixed is not None
+    assert s_mixed.active_track == "pro_plus"
+    assert s_mixed.anchor_source == "pro_heatmap"
+    assert s_mixed.orb_source == "pro_plus_gex"
+
+    engine.reset()
+    assert engine.capabilities["dealer_gex_live"] == "unknown"
+
+
+def test_minor_hardening_chain_iv_refresh_ts_fallback_and_bucket_eviction() -> None:
+    """Verify chain IV refreshes when atm_iv=None, bad occurred_at falls through to bucket_end_at, and oldest bucket evicts."""
+    engine = HybridGexEngine()
+    t0 = _utc(15, 0, 0)
+    spot = 7280.0
+    tau = tau_years_act365(21_600.0)
+
+    # 1. on_chain refreshes last_atm_iv across subsequent calls when atm_iv=None
+    c1 = ChainGeneration(
+        ticker="SPX",
+        expiration=date(2026, 12, 7),
+        as_of_utc=t0,
+        spot_usd=spot,
+        contracts=[
+            OptionContract(contract_symbol="C1", strike_usd=7280.0, right="C", open_interest=1000, implied_vol=0.18),
+        ],
+    )
+    c2 = ChainGeneration(
+        ticker="SPX",
+        expiration=date(2026, 12, 7),
+        as_of_utc=t0 + timedelta(minutes=1),
+        spot_usd=spot,
+        contracts=[
+            OptionContract(contract_symbol="C2", strike_usd=7280.0, right="C", open_interest=1000, implied_vol=0.26),
+        ],
+    )
+    engine.on_chain(c1, tau_years=tau)
+    assert engine._tickers["SPX"].last_atm_iv == pytest.approx(0.18)
+    engine.on_chain(c2, tau_years=tau)
+    assert engine._tickers["SPX"].last_atm_iv == pytest.approx(0.26)
+
+    # 2. Malformed occurred_at falls through to valid bucket_end_at
+    engine.on_dealer_heatmap(_make_heatmap(ts=t0, spot=spot, today_cells={7280.0: 200_000_000.0}))
+    t_flow = t0 + timedelta(seconds=30)
+    bad_ts_rec = _make_flow(agg_id="fallback_ts", ts=t_flow, strike=7280.0, right="C", side="at_ask", contracts=50)
+    bad_ts_rec["occurred_at"] = "not-a-timestamp"
+    bad_ts_rec["bucket_end_at"] = t_flow.isoformat().replace("+00:00", "Z")
+    engine.on_flow(bad_ts_rec)
+    s_flow = engine.materialize("SPX", as_of_utc=t_flow, spot=spot, tau_years=tau)
+    assert s_flow is not None
+    assert 7280.0 in s_flow.flow_delta_profile
+    assert s_flow.flow_delta_profile[7280.0] < 0.0
+
+    # 3. Out-of-order flow bucket eviction always drops chronologically oldest key (min), not insertion-oldest
+    eng_ev = HybridGexEngine()
+    base = _utc(15, 0, 0)
+    for i in range(0, 81):
+        if i == 1:
+            continue  # 80 buckets: 0, 2, 3, ..., 80
+        ts_i = base + timedelta(seconds=15 * i)
+        eng_ev.on_flow(_make_flow(agg_id=f"d_{i}", ts=ts_i, strike=7280.0, right="C", side="at_ask", contracts=1), event_ts=ts_i)
+    # Insert out-of-order bucket i=1 -> len becomes 81 -> must evict chronologically oldest (i=0), retaining i=1..80
+    ts_1 = base + timedelta(seconds=15)
+    eng_ev.on_flow(_make_flow(agg_id="d_1", ts=ts_1, strike=7280.0, right="C", side="at_ask", contracts=1), event_ts=ts_1)
+    keys = sorted(eng_ev._tickers["SPX"].flow_buckets.keys())
+    assert len(keys) == 80
+    assert keys[0] == int(ts_1.timestamp())
+    assert keys[-1] == int((base + timedelta(seconds=15 * 80)).timestamp())
+
+

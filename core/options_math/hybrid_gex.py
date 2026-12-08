@@ -24,6 +24,9 @@ from core.options_math.bsm import MAX_IV, bsm_greeks, solve_forward_iv, tau_year
 VALID_TRACK_MODES = frozenset({"auto", "pro_only", "pro_plus_only"})
 ACTIVE_BUY_SIDES = frozenset({"at_ask", "above_ask", "above_mid"})
 ACTIVE_SELL_SIDES = frozenset({"at_bid", "below_bid", "below_mid"})
+CAPABILITY_UNAVAILABLE_STATUSES = frozenset(
+    {"disabled", "tier_unavailable", "paused_quota", "unavailable", "unauthorized", "off", "false"}
+)
 
 DEFAULT_ATM_IV = 0.25
 DEEP_OTM_GAMMA_FLOOR = 1e-6
@@ -95,7 +98,7 @@ def _extract_event_ts(record: dict[str, Any]) -> datetime | None:
         try:
             return parse_utc_ts(raw)
         except ValueError:
-            return None
+            continue
     return None
 
 
@@ -351,6 +354,19 @@ class HybridGexEngine:
         self._differ.clear()
         self._capabilities.clear()
 
+    @property
+    def capabilities(self) -> dict[str, str]:
+        """Return defensive copy of Pro+ channel capability statuses."""
+        return {
+            "dealer_gex_live": self._capabilities.get("dealer_gex_live", "unknown"),
+            "dealer_heatmap_live_gex": self._capabilities.get("dealer_heatmap_live_gex", "unknown"),
+            "dealer_heatmap_live_vex": self._capabilities.get("dealer_heatmap_live_vex", "unknown"),
+        }
+
+    def _is_pro_plus_channel_disabled(self, channel: str) -> bool:
+        status = self._capabilities.get(channel)
+        return status is not None and status in CAPABILITY_UNAVAILABLE_STATUSES
+
     def on_capabilities(self, caps: dict[str, Any]) -> None:
         """Record Relay /capabilities Pro+ channel availability metadata."""
         if not isinstance(caps, dict):
@@ -405,7 +421,7 @@ class HybridGexEngine:
         iv_val = _finite_float(atm_iv)
         if iv_val is not None and 0.0 < iv_val <= MAX_IV:
             state.last_atm_iv = iv_val
-        elif state.last_atm_iv is None and chain.contracts:
+        elif chain.contracts:
             near_ivs: list[float] = []
             for contract in chain.contracts:
                 k_val = _finite_float(contract.strike_usd)
@@ -677,7 +693,8 @@ class HybridGexEngine:
             if bucket_key > state.latest_flow_bucket_key:
                 state.latest_flow_bucket_key = bucket_key
             while len(state.flow_buckets) > FLOW_MAX_BUCKETS:
-                state.flow_buckets.popitem(last=False)
+                oldest_key = min(state.flow_buckets)
+                del state.flow_buckets[oldest_key]
         else:
             if ts_epoch < bucket.first_ts:
                 bucket.first_ts = ts_epoch
@@ -728,12 +745,16 @@ class HybridGexEngine:
             return surface, orb, ("pro_plus" if has_pro_plus else "warmup")
 
         # track_mode == "auto"
+        surface_cap_ok = not self._is_pro_plus_channel_disabled("dealer_heatmap_live_gex")
+        orb_cap_ok = not self._is_pro_plus_channel_disabled("dealer_gex_live")
         pp_surface_fresh = (
-            state.pro_plus_surface is not None
+            surface_cap_ok
+            and state.pro_plus_surface is not None
             and (as_of_ep - state.pro_plus_surface.anchor_ts.timestamp()) <= self.pro_plus_stale_sec
         )
         pp_orb_fresh = (
-            state.pro_plus_orb is not None
+            orb_cap_ok
+            and state.pro_plus_orb is not None
             and (as_of_ep - state.pro_plus_orb.anchor_ts.timestamp()) <= self.pro_plus_stale_sec
         )
 
@@ -843,6 +864,8 @@ class HybridGexEngine:
         total_gex_usd: float,
         orb_total_gex_usd: float | None,
     ) -> None:
+        if not hybrid_profile and orb_total_gex_usd is None:
+            return
         ts_epoch = as_of.timestamp()
         bucket_15s = int(ts_epoch) // HISTORY_BUCKET_SEC
         frame = _HistoryFrame(
@@ -896,36 +919,59 @@ class HybridGexEngine:
     ) -> tuple[dict[float, float], float | None, float | None, _HistoryFrame | None]:
         min_dt = 0.5 * window_sec
         target = as_of_ep - window_sec
-        best_prev: _HistoryFrame | None = None
-        best_err = float("inf")
+        want_surface = bool(hybrid_profile)
+        want_orb = orb_total_gex_usd is not None
+        if not want_surface and not want_orb:
+            return {}, None, None, None
+
+        best_prev_surface: _HistoryFrame | None = None
+        best_surface_err = float("inf")
+        best_prev_orb: _HistoryFrame | None = None
+        best_orb_err = float("inf")
 
         for frame in history:
             dt_act = as_of_ep - frame.ts_epoch
             if dt_act < min_dt:
                 continue
             err = abs(frame.ts_epoch - target)
-            if err < best_err:
-                best_err = err
-                best_prev = frame
+            if want_surface and frame.hybrid_profile and err < best_surface_err:
+                best_surface_err = err
+                best_prev_surface = frame
+            if want_orb and frame.orb_total_gex_usd is not None and err < best_orb_err:
+                best_orb_err = err
+                best_prev_orb = frame
 
-        if best_prev is None:
-            return {}, None, None, None
+        dg_dt: dict[float, float] = {}
+        total_dg_dt: float | None = None
+        if best_prev_surface is not None:
+            dt_min_surface = (as_of_ep - best_prev_surface.ts_epoch) / 60.0
+            if dt_min_surface > 0.0:
+                strikes = sorted(
+                    set(hybrid_profile.keys()) | set(best_prev_surface.hybrid_profile.keys())
+                )
+                dg_dt = {
+                    k: (
+                        hybrid_profile.get(k, 0.0)
+                        - best_prev_surface.hybrid_profile.get(k, 0.0)
+                    )
+                    / dt_min_surface
+                    for k in strikes
+                }
+                total_dg_dt = (total_gex_usd - best_prev_surface.total_gex_usd) / dt_min_surface
+            else:
+                best_prev_surface = None
 
-        dt_min = (as_of_ep - best_prev.ts_epoch) / 60.0
-        if dt_min <= 0.0:
-            return {}, None, None, None
-
-        strikes = sorted(set(hybrid_profile.keys()) | set(best_prev.hybrid_profile.keys()))
-        dg_dt = {
-            k: (hybrid_profile.get(k, 0.0) - best_prev.hybrid_profile.get(k, 0.0)) / dt_min
-            for k in strikes
-        }
-        total_dg_dt = (total_gex_usd - best_prev.total_gex_usd) / dt_min
         orb_dg_dt: float | None = None
-        if orb_total_gex_usd is not None and best_prev.orb_total_gex_usd is not None:
-            orb_dg_dt = (orb_total_gex_usd - best_prev.orb_total_gex_usd) / dt_min
+        if (
+            best_prev_orb is not None
+            and orb_total_gex_usd is not None
+            and best_prev_orb.orb_total_gex_usd is not None
+        ):
+            dt_min_orb = (as_of_ep - best_prev_orb.ts_epoch) / 60.0
+            if dt_min_orb > 0.0:
+                orb_dg_dt = (orb_total_gex_usd - best_prev_orb.orb_total_gex_usd) / dt_min_orb
 
-        return dg_dt, total_dg_dt, orb_dg_dt, best_prev
+        return dg_dt, total_dg_dt, orb_dg_dt, best_prev_surface
 
     def _apply_wall_and_flip_guard(
         self,
