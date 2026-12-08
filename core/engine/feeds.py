@@ -934,12 +934,23 @@ class ParquetReplayFeed:
             )
             params = [fl_g, _to_naive_utc(lo_utc), hi_naive]
 
+        utc = timezone.utc
         for row in con.execute(sql, params).fetchall():
             ev_raw = row[20]
             if ev_raw is None:
                 continue
-            ts_utc = _duck_ts_to_utc(ev_raw)
-            occ_ts = _duck_ts_to_utc(row[2]) if row[2] is not None else ts_utc
+            ts_utc = (
+                ev_raw.replace(tzinfo=utc)
+                if (type(ev_raw) is datetime and ev_raw.tzinfo is None)
+                else _duck_ts_to_utc(ev_raw)
+            )
+            r2 = row[2]
+            if r2 is None:
+                occ_ts = ts_utc
+            elif type(r2) is datetime and r2.tzinfo is None:
+                occ_ts = r2.replace(tzinfo=utc)
+            else:
+                occ_ts = _duck_ts_to_utc(r2)
             payload = {
                 "aggregate_id": row[0],
                 "kind": row[1],
@@ -1015,6 +1026,97 @@ class ParquetReplayFeed:
 
         self.events_processed += count
         return count, signals
+
+    def replay_slices(
+        self,
+        slice_timestamps: list[datetime],
+        on_slice: Callable[[datetime], None],
+    ) -> int:
+        """Single-pass causal replay invoking `on_slice(ts)` at each ordered UTC timestamp.
+
+        Reads DuckDB in `chunk_minutes` windows instead of re-scanning Parquet at every slice
+        boundary while delivering identical causal event batches to `CoreEngine`.
+        """
+        if not slice_timestamps:
+            return 0
+        with self._duck_lock:
+            if not self._loaded:
+                self.load()
+            con = self._require_con()
+
+            targets = sorted(parse_utc_ts(ts) for ts in slice_timestamps)
+            final_target = targets[-1]
+            if self.cursor_ts is not None and final_target <= self.cursor_ts:
+                for ts in targets:
+                    on_slice(ts)
+                return 0
+
+            slice_idx = 0
+            n_targets = len(targets)
+            while slice_idx < n_targets and self.cursor_ts is not None and targets[slice_idx] <= self.cursor_ts:
+                self._seed_pending_warmup(targets[slice_idx])
+                on_slice(targets[slice_idx])
+                slice_idx += 1
+
+            count = 0
+            lo_utc = self.cursor_ts
+            chunk_delta = timedelta(minutes=self._chunk_minutes)
+
+            if lo_utc is None:
+                starts: list[datetime] = []
+                if self.first_ws_ts is not None:
+                    starts.append(self.first_ws_ts)
+                if self._rest_events:
+                    starts.append(self._rest_events[0][0])
+                anchor = min(starts) if starts else final_target
+                win_end = min(final_target, anchor + chunk_delta)
+            else:
+                win_end = min(final_target, lo_utc + chunk_delta)
+
+            while slice_idx < n_targets:
+                merged = heapq.merge(
+                    self._iter_chunk_rest(win_end),
+                    self._iter_chunk_index(con, lo_utc, win_end),
+                    self._iter_chunk_trades(con, lo_utc, win_end),
+                    self._iter_chunk_flow(con, lo_utc, win_end),
+                    key=_MERGE_KEY,
+                )
+                pending: list[tuple[Any, ...]] = []
+                for ev in merged:
+                    ev_ts = ev[0]
+                    while slice_idx < n_targets and ev_ts > targets[slice_idx]:
+                        sl_ts = targets[slice_idx]
+                        self._seed_pending_warmup(sl_ts)
+                        if pending:
+                            count += len(pending)
+                            self.engine.apply_replay_batch(pending)
+                            pending.clear()
+                        self.cursor_ts = sl_ts
+                        on_slice(sl_ts)
+                        slice_idx += 1
+                    pending.append(ev)
+
+                if pending:
+                    self._seed_pending_warmup(win_end)
+                    count += len(pending)
+                    self.engine.apply_replay_batch(pending)
+                    pending.clear()
+
+                while slice_idx < n_targets and targets[slice_idx] <= win_end:
+                    sl_ts = targets[slice_idx]
+                    self._seed_pending_warmup(sl_ts)
+                    self.cursor_ts = sl_ts
+                    on_slice(sl_ts)
+                    slice_idx += 1
+
+                lo_utc = win_end
+                self.cursor_ts = win_end
+                if win_end >= final_target:
+                    break
+                win_end = min(final_target, win_end + chunk_delta)
+
+            self.events_processed += count
+            return count
 
     def _step_until_collect_signals(
         self, target_ts_utc: datetime

@@ -716,13 +716,14 @@ def run_spatial_replay(
         con.execute("SET preserve_insertion_order=false")
 
         tickers = (norm_ticker, "SPY") if norm_ticker == "SPX" else (norm_ticker,)
-        engine = CoreEngine(spatial_track_mode=norm_mode)
+        engine = CoreEngine(spatial_track_mode=norm_mode, enable_flow_ladder=False)
         feed = ParquetReplayFeed(
             root,
             engine,
             session_date=session_date.strip(),
             tickers=tickers,
             con=con,
+            chunk_minutes=480,
             include_pro_plus=(norm_mode != "pro_only"),
         )
         feed.load()
@@ -743,9 +744,14 @@ def run_spatial_replay(
                 last_min = last_ts.replace(second=0, microsecond=0)
             end_utc = min(rth_close_utc, max(rth_open_utc, last_min))
 
+            slice_targets: list[datetime] = []
             cur_utc = rth_open_utc
             while cur_utc <= end_utc:
-                feed.step_until(cur_utc)
+                slice_targets.append(cur_utc)
+                cur_utc += timedelta(minutes=1)
+
+            def _capture_slice(cur_utc: datetime) -> None:
+                nonlocal negative_pdf_frames
                 sf = engine.get_spatial_field(norm_ticker)
                 rnd_latest = (sf.get("rnd_cone") or {}).get("latest")
                 hyb = sf.get("hybrid_gex")
@@ -930,7 +936,7 @@ def run_spatial_replay(
                         }
                     )
 
-                cur_utc += timedelta(minutes=1)
+            feed.replay_slices(slice_targets, _capture_slice)
 
         replay_elapsed_sec = round(time.perf_counter() - t0, 3)
 

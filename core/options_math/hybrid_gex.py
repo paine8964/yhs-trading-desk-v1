@@ -620,15 +620,16 @@ class HybridGexEngine:
         if not isinstance(record, dict):
             return
 
-        raw_kind = record.get("kind") or record.get("record_type") or "order"
-        if raw_kind != "order" and str(raw_kind).strip().lower() != "order":
+        rec_get = record.get
+
+        raw_dte = rec_get("min_dte")
+        if type(raw_dte) is int:
+            if raw_dte != 0:
+                return
+        elif _int_or_none(raw_dte) != 0:
             return
 
-        min_dte = _int_or_none(record.get("min_dte"))
-        if min_dte != 0:
-            return
-
-        raw_side = record.get("side")
+        raw_side = rec_get("side")
         if type(raw_side) is str:
             if raw_side in ACTIVE_BUY_SIDES:
                 s_aggr = 1.0
@@ -645,50 +646,80 @@ class HybridGexEngine:
         else:
             return
 
-        raw_right = record.get("right")
-        if raw_right == "C" or raw_right == "P":
-            pass
-        elif isinstance(raw_right, str) and raw_right.strip().upper() in ("C", "P", "CALL", "PUT"):
-            pass
-        else:
+        raw_kind = rec_get("kind")
+        if raw_kind is None:
+            raw_kind = rec_get("record_type") or "order"
+        if raw_kind != "order" and str(raw_kind).strip().lower() != "order":
             return
 
-        min_k = _finite_float(record.get("min_strike_usd"))
-        max_k = _finite_float(record.get("max_strike_usd"))
-        if min_k is None and max_k is None:
-            single_k = _finite_float(record.get("strike_usd"))
-            if single_k is None or single_k <= 0.0:
+        raw_right = rec_get("right")
+        if raw_right != "C" and raw_right != "P":
+            if not (isinstance(raw_right, str) and raw_right.strip().upper() in ("C", "P", "CALL", "PUT")):
                 return
-            strike = _norm_strike(single_k)
-        else:
-            if min_k is None or max_k is None or min_k <= 0.0 or max_k <= 0.0:
-                return
-            if min_k != max_k and not math.isclose(min_k, max_k, rel_tol=0.0, abs_tol=1e-6):
-                return
-            strike = _norm_strike(min_k)
 
-        contracts = _non_negative_int(record.get("contracts"))
-        if contracts is None or contracts <= 0:
-            return
+        raw_min_k = rec_get("min_strike_usd")
+        raw_max_k = rec_get("max_strike_usd")
+        if type(raw_min_k) is float and type(raw_max_k) is float:
+            if raw_min_k <= 0.0 or raw_max_k <= 0.0 or not math.isfinite(raw_min_k):
+                return
+            if raw_min_k != raw_max_k and abs(raw_min_k - raw_max_k) > 1e-6:
+                return
+            strike = round(raw_min_k, 4)
+        else:
+            min_k = _finite_float(raw_min_k)
+            max_k = _finite_float(raw_max_k)
+            if min_k is None and max_k is None:
+                single_k = _finite_float(rec_get("strike_usd"))
+                if single_k is None or single_k <= 0.0:
+                    return
+                strike = round(single_k, 4)
+            else:
+                if min_k is None or max_k is None or min_k <= 0.0 or max_k <= 0.0:
+                    return
+                if min_k != max_k and abs(min_k - max_k) > 1e-6:
+                    return
+                strike = round(min_k, 4)
+
+        raw_contracts = rec_get("contracts")
+        if type(raw_contracts) is int:
+            if raw_contracts <= 0:
+                return
+            contracts = raw_contracts
+        else:
+            c_val = _non_negative_int(raw_contracts)
+            if c_val is None or c_val <= 0:
+                return
+            contracts = c_val
 
         if event_ts is not None:
-            ts = _ensure_utc(event_ts)
+            ts = (
+                event_ts
+                if (type(event_ts) is datetime and event_ts.tzinfo is timezone.utc)
+                else _ensure_utc(event_ts)
+            )
         else:
             ts = _extract_event_ts(record)
             if ts is None:
                 return
         ts_epoch = ts.timestamp()
 
-        raw_ticker = record.get("ticker")
+        raw_ticker = rec_get("ticker")
         ticker = "SPX" if (raw_ticker is None or raw_ticker == "SPX") else _norm_ticker(raw_ticker)
         if not ticker:
             ticker = "SPX"
 
-        premium = _finite_float(record.get("premium_usd"))
-        premium_usd = premium if (premium is not None and premium >= 0.0) else 0.0
+        raw_prem = rec_get("premium_usd")
+        if type(raw_prem) is float and raw_prem >= 0.0 and math.isfinite(raw_prem):
+            premium_usd = raw_prem
+        else:
+            premium = _finite_float(raw_prem)
+            premium_usd = premium if (premium is not None and premium >= 0.0) else 0.0
 
-        raw_agg = record.get("aggregate_id")
-        agg_id = raw_agg.strip() if type(raw_agg) is str else str(raw_agg or "").strip()
+        raw_agg = rec_get("aggregate_id")
+        if type(raw_agg) is str and raw_agg:
+            agg_id = raw_agg if (raw_agg[0] != " " and raw_agg[-1] != " ") else raw_agg.strip()
+        else:
+            agg_id = str(raw_agg or "").strip()
         if agg_id:
             delta_contracts, _ = self._differ.diff(agg_id, contracts, premium_usd, ts_epoch)
         else:
@@ -699,10 +730,10 @@ class HybridGexEngine:
 
         weight = (
             WEIGHT_VOL_GT_OI
-            if bool(record.get("volume_greater_than_oi", False))
+            if rec_get("volume_greater_than_oi")
             else WEIGHT_VOL_LE_OI
         )
-        if bool(record.get("has_sweep", False)):
+        if rec_get("has_sweep"):
             weight *= WEIGHT_SWEEP
 
         # Both Calls and Puts have positive Gamma: client buy (+1) -> dealer short Gamma (-1).

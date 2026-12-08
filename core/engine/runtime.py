@@ -347,8 +347,10 @@ class CoreEngine:
         *,
         spatial_track_mode: str = "auto",
         enable_spatial_field_overlay: bool = False,
+        enable_flow_ladder: bool = True,
     ) -> None:
         self._lock = threading.RLock()
+        self._enable_flow_ladder = bool(enable_flow_ladder)
         self.clock = CausalClock()
         self.bars = MultiTfBarAggregator()
         self.vwap = SpxVwapCalculator()
@@ -875,10 +877,11 @@ class CoreEngine:
                 flow_record["underlying_price_usd"] = spot
 
         self._flow_event_ts = event_ts
-        self.flow_ladder.on_flow(
-            flow_record,
-            delta_lookup=self._lookup_spx_delta,
-        )
+        if self._enable_flow_ladder:
+            self.flow_ladder.on_flow(
+                flow_record,
+                delta_lookup=self._lookup_spx_delta,
+            )
         self.spatial_field.on_flow(flow_record, event_ts=event_ts)
 
         if spot is None:
