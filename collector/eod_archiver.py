@@ -49,6 +49,7 @@ class EodArchiver:
         self._completed_dates: set[str] = set()
         self._history_1m_tier_latched: bool = False
         self._history_1m_quota_paused: bool = False
+        self._history_1m_quota_paused_date: str | None = None
         self._history_1m_status: str = self.get_pro_plus_status()
 
     def get_pro_plus_status(self) -> str:
@@ -68,9 +69,20 @@ class EodArchiver:
         ):
             self._history_1m_status = "tier_unavailable"
             return "tier_unavailable"
-        if self._history_1m_quota_paused or not self._rest.has_quota_headroom(
+        required_headroom = (
             self._config.pro_plus_min_quota_reserve + HISTORY_1M_QUOTA_BUFFER
-        ):
+        )
+        if self._history_1m_quota_paused:
+            if (
+                self._history_1m_quota_paused_date != today_et_str()
+                and self._rest.has_quota_headroom(required_headroom)
+            ):
+                self._history_1m_quota_paused = False
+                self._history_1m_quota_paused_date = None
+            else:
+                self._history_1m_status = "paused_quota"
+                return "paused_quota"
+        if not self._rest.has_quota_headroom(required_headroom):
             self._history_1m_status = "paused_quota"
             return "paused_quota"
         self._history_1m_status = "active"
@@ -248,12 +260,12 @@ class EodArchiver:
             stats_writer.close()
             term_writer.close()
 
-    def _local_heatmap_expirations(
-        self, session_date: str, ticker: str
-    ) -> set[str] | None:
-        """Scan local raw heatmap JSONL files for known expirations of ``ticker``."""
+    def _load_local_heatmap_expirations_map(
+        self, session_date: str
+    ) -> dict[str, set[str]]:
+        """Single-pass scan of local raw heatmap JSONL files for all tickers' expirations."""
         raw_dir = self._config.data_dir / "raw" / session_date
-        target_ticker = ticker.upper()
+        result: dict[str, set[str]] = {}
         for filename in (
             "rest_dealer_heatmap_live_gex.jsonl",
             "rest_dealer_heatmap.jsonl",
@@ -261,7 +273,7 @@ class EodArchiver:
             path = raw_dir / filename
             if not path.exists():
                 continue
-            found: set[str] = set()
+            file_map: dict[str, set[str]] = {}
             try:
                 with path.open("r", encoding="utf-8") as fh:
                     for line in fh:
@@ -278,10 +290,10 @@ class EodArchiver:
                         row_ticker = row.get("ticker")
                         if not isinstance(row_ticker, str) and isinstance(data, dict):
                             row_ticker = data.get("ticker")
-                        if (
-                            not isinstance(row_ticker, str)
-                            or row_ticker.strip().upper() != target_ticker
-                        ):
+                        if not isinstance(row_ticker, str):
+                            continue
+                        tk = row_ticker.strip().upper()
+                        if not tk or tk in result:
                             continue
                         raw_exps = (
                             data.get("expirations")
@@ -291,15 +303,24 @@ class EodArchiver:
                         if not isinstance(raw_exps, list):
                             raw_exps = row.get("expirations")
                         if isinstance(raw_exps, list):
-                            for exp in raw_exps:
-                                if exp:
-                                    found.add(str(exp).strip())
+                            exps = {str(exp).strip() for exp in raw_exps if exp}
+                            if exps:
+                                file_map.setdefault(tk, set()).update(exps)
             except OSError as exc:
                 logger.debug("Failed reading local heatmap %s: %s", path, exc)
                 continue
-            if found:
-                return found
-        return None
+            for tk, exps in file_map.items():
+                if tk not in result:
+                    result[tk] = exps
+        return result
+
+    def _local_heatmap_expirations(
+        self, session_date: str, ticker: str
+    ) -> set[str] | None:
+        """Scan local raw heatmap JSONL files for known expirations of ``ticker``."""
+        return self._load_local_heatmap_expirations_map(session_date).get(
+            ticker.upper()
+        )
 
     async def _backfill_dealer_gex_history_1m(self, session_date: str) -> None:
         """Backfill Pro+ 1m official Dealer GEX ground truth for 0DTE tickers."""
@@ -320,6 +341,7 @@ class EodArchiver:
         required_headroom = reserve + HISTORY_1M_QUOTA_BUFFER
         if not self._rest.has_quota_headroom(required_headroom):
             self._history_1m_quota_paused = True
+            self._history_1m_quota_paused_date = today_et_str()
             self._history_1m_status = "paused_quota"
             logger.warning(
                 "Skipping Pro+ 1m Dealer GEX backfill for %s: quota headroom below %d (remaining=%s)",
@@ -330,6 +352,7 @@ class EodArchiver:
             return
 
         self._history_1m_quota_paused = False
+        self._history_1m_quota_paused_date = None
         self._history_1m_status = "active"
 
         provider_map: dict[str, set[str]] = {}
@@ -347,18 +370,25 @@ class EodArchiver:
                     "expirations_provider failed for %s: %s", session_date, exc
                 )
 
+        tickers_upper = [
+            t.upper() for t in self._config.pro_plus_eod_history_1m_tickers
+        ]
+        local_heatmap_map: dict[str, set[str]] = {}
+        if any(tk not in provider_map for tk in tickers_upper):
+            local_heatmap_map = await asyncio.to_thread(
+                self._load_local_heatmap_expirations_map, session_date
+            )
+
         writer = JsonlAppender(
             self._config.data_dir, "rest_dealer_gex_history_1m", flush_every=100
         )
         fetched_at = _utc_now_iso()
         try:
-            for ticker in self._config.pro_plus_eod_history_1m_tickers:
-                tk = ticker.upper()
-
+            for tk in tickers_upper:
                 # 3-tier 0DTE expiration check (never calls get_expiry_breakdown)
                 known_exps: set[str] | None = provider_map.get(tk)
                 if known_exps is None:
-                    known_exps = self._local_heatmap_expirations(session_date, tk)
+                    known_exps = local_heatmap_map.get(tk)
                 if known_exps is not None and session_date not in known_exps:
                     logger.debug(
                         "Skipping 1m Dealer GEX backfill for %s on %s (not 0DTE)",
@@ -369,6 +399,7 @@ class EodArchiver:
 
                 if not self._rest.has_quota_headroom(required_headroom):
                     self._history_1m_quota_paused = True
+                    self._history_1m_quota_paused_date = today_et_str()
                     self._history_1m_status = "paused_quota"
                     logger.warning(
                         "Pausing Pro+ 1m Dealer GEX backfill before %s (%s): quota headroom below %d",
@@ -418,6 +449,7 @@ class EodArchiver:
 
                 if rows is None:
                     self._history_1m_quota_paused = True
+                    self._history_1m_quota_paused_date = today_et_str()
                     self._history_1m_status = "paused_quota"
                     logger.warning(
                         "Pro+ 1m Dealer GEX backfill aborted mid-pagination for %s (%s) due to quota reserve",
@@ -580,6 +612,8 @@ class EodArchiver:
                 "ts",
                 "timestamp",
                 "minute_at",
+                "snapshot_at",
+                "generated_at",
                 "t",
                 "executed_at",
                 "_polled_at",

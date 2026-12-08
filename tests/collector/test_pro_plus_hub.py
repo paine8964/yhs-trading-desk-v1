@@ -149,6 +149,7 @@ def test_rest_discover_seeding_and_quota_headroom_sentinel(tmp_path: Path) -> No
         }
     )
     assert client.is_unlimited_quota() is True
+    assert client.last_quota_remaining is None
     client.last_quota_remaining = 0
     assert client.has_quota_headroom(15000) is True
     assert client.is_capability_available("derived.dealer_gex_live") is True
@@ -762,6 +763,152 @@ async def test_pro_plus_poller_run_initial_probe_ordering_and_403_loop_exit(
     assert status["last_success_utc"]["dealer_heatmap_live_vex"] is None
 
 
+@pytest.mark.asyncio
+async def test_pro_plus_poller_external_cancellation_and_fault_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import inspect
+    import collector.pro_plus_poller as poller_mod
+    from collector.pro_plus_poller import ProPlusPoller
+
+    # Verify default initial-probe timeout exceeds non-RTH 30s sleep stagger
+    sig = inspect.signature(ProPlusPoller._wait_for_initial_probe)
+    assert sig.parameters["timeout"].default == 35.0
+
+    # 1. External cancellation of run() drains child tasks BEFORE close() and closes writers
+    cfg = _make_pro_plus_config(tmp_path / "cancel", monkeypatch, mode="auto")
+    rest = YhsRestClient(cfg)
+    _seed_all_pro_plus_available(rest)
+    monkeypatch.setattr(poller_mod, "is_rth_et", lambda: True)
+    monkeypatch.setattr(poller_mod, "today_et_str", lambda: "2026-12-08")
+
+    started = asyncio.Event()
+    events: list[str] = []
+    call_count = 0
+
+    async def _mock_heatmap(ticker: str, *, metric: str = "gex") -> RestResult:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            return RestResult(
+                data={"data": {"ticker": ticker, "expirations": ["2026-12-08"]}}
+            )
+        started.set()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            events.append(f"child_cancelled:{metric}")
+            raise
+        return RestResult(data=None)
+
+    async def _mock_gex_live(ticker: str) -> RestResult:
+        started.set()
+        return RestResult(data={"data": {"ticker": ticker, "net_gex_usd": 1.0}})
+
+    rest.get_dealer_heatmap_live = AsyncMock(side_effect=_mock_heatmap)  # type: ignore[method-assign]
+    rest.get_dealer_gex_live = AsyncMock(side_effect=_mock_gex_live)  # type: ignore[method-assign]
+
+    poller = ProPlusPoller(cfg, rest)
+    orig_close = poller.close
+
+    def _tracked_close() -> None:
+        events.append("poller_close")
+        orig_close()
+
+    poller.close = _tracked_close  # type: ignore[method-assign]
+
+    stop_event = asyncio.Event()
+    run_task = asyncio.create_task(poller.run(stop_event))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    await asyncio.sleep(0.05)
+
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    # All child tasks must be finished (no lingering poll-pro-plus-* tasks)
+    lingering = [
+        t for t in asyncio.all_tasks() if t.get_name().startswith("poll-pro-plus-")
+    ]
+    assert lingering == []
+    # Writers closed AFTER child tasks unwound
+    assert any(e.startswith("child_cancelled:") for e in events)
+    assert events[-1] == "poller_close"
+    assert poller._gex_live_writer._fh is None
+    assert poller._heatmap_gex_writer._fh is None
+    assert poller._heatmap_vex_writer._fh is None
+
+    # 2. Unexpected child exception is isolated (does not crash sibling Pro tasks)
+    cfg2 = _make_pro_plus_config(tmp_path / "fault", monkeypatch, mode="auto")
+    rest2 = YhsRestClient(cfg2)
+    _seed_all_pro_plus_available(rest2)
+    poller2 = ProPlusPoller(cfg2, rest2)
+
+    async def _boom_loop(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("synthetic fatal poller bug")
+
+    poller2._run_gex_live_loop = _boom_loop  # type: ignore[method-assign]
+    stop_event2 = asyncio.Event()
+    await asyncio.wait_for(poller2.run(stop_event2), timeout=2.0)
+    lingering2 = [
+        t for t in asyncio.all_tasks() if t.get_name().startswith("poll-pro-plus-")
+    ]
+    assert lingering2 == []
+    assert poller2._gex_live_writer._fh is None
+
+
+@pytest.mark.asyncio
+async def test_pro_plus_poller_gex_live_confirms_0dte_without_heatmap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import collector.pro_plus_poller as poller_mod
+    from collector.pro_plus_poller import ProPlusPoller
+
+    cfg = _make_pro_plus_config(tmp_path, monkeypatch, mode="auto", tickers="SPX")
+    rest = YhsRestClient(cfg)
+    rest.seed_from_discover(
+        {
+            "quota": {"monthly_limit": 100000, "monthly_remaining": 90000},
+            "capabilities_detail": [
+                {"command": "derived.dealer_gex_live", "available": True},
+                {"command": "derived.dealer_heatmap_live", "available": False},
+            ],
+        }
+    )
+    current_day = {"date": "2026-12-08"}
+    monkeypatch.setattr(poller_mod, "today_et_str", lambda: current_day["date"])
+
+    rest.get_dealer_gex_live = AsyncMock(  # type: ignore[method-assign]
+        return_value=RestResult(
+            data={"data": {"ticker": "SPX", "net_gex_usd": 250.0}}, status_code=200
+        )
+    )
+
+    poller = ProPlusPoller(cfg, rest)
+    try:
+        assert poller.get_status()["channels"]["dealer_heatmap_live_gex"] == "tier_unavailable"
+        assert poller.get_status()["today_0dte_eligible"]["SPX"] is None
+
+        await poller.poll_gex_live_once()
+        assert poller.get_status()["today_0dte_eligible"]["SPX"] is True
+        # Must NOT pollute get_session_expirations
+        assert poller.get_session_expirations("2026-12-08") == {}
+
+        # ET rollover clears _gex_live_confirmed_0dte
+        current_day["date"] = "2026-12-09"
+        assert poller.get_status()["today_0dte_eligible"]["SPX"] is None
+
+        # 304 Not Modified also confirms 0DTE eligibility
+        rest.get_dealer_gex_live = AsyncMock(  # type: ignore[method-assign]
+            return_value=RestResult(data=None, not_modified=True, status_code=304)
+        )
+        await poller.poll_gex_live_once()
+        assert poller.get_status()["today_0dte_eligible"]["SPX"] is True
+    finally:
+        poller.close()
+
+
 def _make_eod_pro_plus_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -849,9 +996,19 @@ async def test_eod_archiver_backfills_history_1m_respecting_0dte_and_historical_
             else {}
         ),
     )
+    scan_calls_1 = 0
+    orig_scan_1 = archiver1._load_local_heatmap_expirations_map
+
+    def _spy_scan_1(d: str) -> dict[str, set[str]]:
+        nonlocal scan_calls_1
+        scan_calls_1 += 1
+        return orig_scan_1(d)
+
+    archiver1._load_local_heatmap_expirations_map = _spy_scan_1  # type: ignore[method-assign]
     assert archiver1.get_pro_plus_status() == "active"
     await archiver1._backfill_dealer_gex_history_1m("2026-12-08")
 
+    assert scan_calls_1 == 0
     assert rest1.get_expiry_breakdown.await_count == 0
     assert rest1.get_dealer_gex_history_1m.await_count == 1
     assert rest1.get_dealer_gex_history_1m.call_args.args == ("SPX", "2026-12-08")
@@ -964,10 +1121,38 @@ async def test_eod_archiver_backfills_history_1m_respecting_0dte_and_historical_
     rest3.get_dealer_gex_history_1m = AsyncMock(side_effect=_mock_hist_local)  # type: ignore[method-assign]
 
     archiver3 = EodArchiver(cfg3, rest3)
+    scan_calls_3 = 0
+    orig_scan_3 = archiver3._load_local_heatmap_expirations_map
+
+    def _spy_scan_3(d: str) -> dict[str, set[str]]:
+        nonlocal scan_calls_3
+        scan_calls_3 += 1
+        return orig_scan_3(d)
+
+    archiver3._load_local_heatmap_expirations_map = _spy_scan_3  # type: ignore[method-assign]
     await archiver3._backfill_dealer_gex_history_1m("2026-12-08")
 
+    assert scan_calls_3 == 1
     assert rest3.get_expiry_breakdown.await_count == 0
     assert local_calls == ["SPX"]
+
+    # Verify snapshot_at and generated_at sort tiers in _build_cleaned_sorted_query
+    con_sort = duckdb.connect(database=":memory:")
+    try:
+        sql_snap, has_snap = EodArchiver._build_cleaned_sorted_query(
+            con_sort,
+            "(SELECT 'SPX' AS ticker, '2026-12-08T14:30:00Z' AS snapshot_at)",
+            "2026-12-08",
+        )
+        assert has_snap is True and '"snapshot_at" ASC' in sql_snap
+        sql_gen, has_gen = EodArchiver._build_cleaned_sorted_query(
+            con_sort,
+            "(SELECT 'SPX' AS ticker, '2026-12-08T14:30:00Z' AS generated_at)",
+            "2026-12-08",
+        )
+        assert has_gen is True and '"generated_at" ASC' in sql_gen
+    finally:
+        con_sort.close()
 
 
 @pytest.mark.asyncio
@@ -1049,6 +1234,37 @@ async def test_eod_archiver_history_1m_quota_buffer_and_403_isolation(
     # Subsequent backfill call makes 0 requests once latched tier_unavailable
     await archiver3._backfill_dealer_gex_history_1m("2026-12-08")
     assert rest3.get_dealer_gex_history_1m.await_count == 1
+
+    # Sub-case 4: Overnight quota-pause recovery on a new ET date
+    import collector.eod_archiver as eod_mod
+
+    current_et = {"date": "2026-12-08"}
+    monkeypatch.setattr(eod_mod, "today_et_str", lambda: current_et["date"])
+
+    cfg4 = _make_eod_pro_plus_config(
+        tmp_path / "overnight", monkeypatch, mode="auto", min_quota_reserve=15000
+    )
+    rest4 = YhsRestClient(cfg4)
+    _seed_history_1m_available(rest4, remaining=90000)
+    rest4.get_dealer_gex_history_1m = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+    archiver4 = EodArchiver(cfg4, rest4)
+    await archiver4._backfill_dealer_gex_history_1m("2026-12-08")
+    assert archiver4.get_pro_plus_status() == "paused_quota"
+
+    # Same ET date: remains paused_quota
+    assert archiver4.get_pro_plus_status() == "paused_quota"
+
+    # Next ET date, but quota still below reserve + 100: remains paused_quota
+    current_et["date"] = "2026-12-09"
+    rest4.last_quota_remaining = 15050
+    assert archiver4.get_pro_plus_status() == "paused_quota"
+
+    # Next ET date with restored headroom >= reserve + 100: clears latch -> active
+    rest4.last_quota_remaining = 50000
+    assert archiver4.get_pro_plus_status() == "active"
+    assert archiver4._history_1m_quota_paused is False
+    assert archiver4._history_1m_quota_paused_date is None
 
 
 @pytest.mark.asyncio

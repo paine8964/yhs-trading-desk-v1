@@ -275,6 +275,8 @@ class YhsRestClient:
                 monthly_remaining, bool
             ):
                 self.last_quota_remaining = monthly_remaining
+            elif monthly_remaining is None and self.quota_monthly_limit is None:
+                self.last_quota_remaining = None
         else:
             self.quota_monthly_limit = None
 

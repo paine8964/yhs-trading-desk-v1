@@ -79,6 +79,7 @@ class ProPlusPoller:
         self._session_date: str | None = None
         self._expirations_by_ticker: dict[str, set[str]] = {}
         self._gex_live_404_skip: set[str] = set()
+        self._gex_live_confirmed_0dte: set[str] = set()
         self._expiry_breakdown_probed: set[str] = set()
         self._initial_probe_done: asyncio.Event = asyncio.Event()
 
@@ -115,6 +116,7 @@ class ProPlusPoller:
             self._session_date = session_date
             self._expirations_by_ticker.clear()
             self._gex_live_404_skip.clear()
+            self._gex_live_confirmed_0dte.clear()
             self._expiry_breakdown_probed.clear()
             self._initial_probe_done = asyncio.Event()
             old_event.set()
@@ -128,6 +130,8 @@ class ProPlusPoller:
             return False
         if tk in self._expirations_by_ticker:
             return session_date in self._expirations_by_ticker[tk]
+        if tk in self._gex_live_confirmed_0dte:
+            return True
         return None
 
     def get_session_expirations(self, session_date: str) -> dict[str, set[str]]:
@@ -329,6 +333,7 @@ class ProPlusPoller:
                     return
                 if status_code == 404:
                     self._gex_live_404_skip.add(tk)
+                    self._gex_live_confirmed_0dte.discard(tk)
                     logger.info(
                         "dealer_gex_live returned 404 for %s on %s; skipping for rest of session",
                         tk,
@@ -337,6 +342,9 @@ class ProPlusPoller:
                     continue
                 logger.warning("dealer_gex_live failed for %s: %s", tk, exc)
                 continue
+
+            if res.status_code in (200, 304) and (res.not_modified or res.data):
+                self._gex_live_confirmed_0dte.add(tk)
 
             if res.not_modified or not res.data:
                 if res.not_modified:
@@ -364,7 +372,7 @@ class ProPlusPoller:
             return False
 
     async def _wait_for_initial_probe(
-        self, stop_event: asyncio.Event, timeout: float = 25.0
+        self, stop_event: asyncio.Event, timeout: float = 35.0
     ) -> None:
         if self._initial_probe_done.is_set() or stop_event.is_set():
             return
@@ -420,7 +428,7 @@ class ProPlusPoller:
                     self._channel_status["dealer_heatmap_live_gex"] == "active"
                     and probed_session_date != current_date
                 ):
-                    await self._wait_for_initial_probe(stop_event, timeout=25.0)
+                    await self._wait_for_initial_probe(stop_event)
                     probed_session_date = current_date
                     if stop_event.is_set():
                         break
@@ -485,5 +493,18 @@ class ProPlusPoller:
 
         try:
             await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        except Exception:
+            logger.exception("ProPlusPoller unexpected error; isolating from Pro hub")
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            return
         finally:
             self.close()
