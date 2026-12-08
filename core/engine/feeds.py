@@ -38,6 +38,7 @@ DEFAULT_CORE_TICKERS: tuple[str, ...] = (
 )
 
 _IGNORE_WS_CHANNELS = frozenset({"hello", "heartbeat", "ping", "pong", "subscribed", "ack"})
+_PRO_PLUS_WARMUP_CHANNELS = frozenset({"dealer_gex_live", "dealer_heatmap_live_gex"})
 _MERGE_KEY = itemgetter(0, 1)
 
 
@@ -189,6 +190,41 @@ class RelayLiveFeed:
 
         return "none", None
 
+    async def _fetch_capabilities(
+        self, client: httpx.AsyncClient
+    ) -> dict[str, Any] | None:
+        try:
+            resp = await client.get("/capabilities")
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    return payload
+        except (httpx.HTTPError, ValueError):
+            pass
+        return None
+
+    async def _fetch_pro_plus_snapshots(
+        self, client: httpx.AsyncClient
+    ) -> list[dict[str, Any]]:
+        try:
+            resp = await client.get("/snapshots")
+            if resp.status_code == 200:
+                body = resp.json()
+                if isinstance(body, dict) and isinstance(body.get("snapshots"), list):
+                    return [
+                        item
+                        for item in body["snapshots"]
+                        if isinstance(item, dict)
+                        and str(item.get("channel") or "")
+                        .strip()
+                        .lower()
+                        .replace("-", "_")
+                        in _PRO_PLUS_WARMUP_CHANNELS
+                    ]
+        except (httpx.HTTPError, ValueError):
+            pass
+        return []
+
     async def _consume_once(
         self,
         stop_event: asyncio.Event,
@@ -272,10 +308,69 @@ class RelayLiveFeed:
                         )
                         cutover_signals.extend(self.engine.on_event(env))
 
+                caps = await self._fetch_capabilities(http_client)
+                if caps is not None:
+                    self.engine.on_event(
+                        EventEnvelope(
+                            seq=0,
+                            channel="capabilities",
+                            ticker="",
+                            ts_utc=self.engine.clock.now_utc()
+                            or datetime.now(timezone.utc),
+                            data=caps,
+                        )
+                    )
+
+                pro_plus_snaps = (
+                    await self._fetch_pro_plus_snapshots(http_client)
+                    if mode == "bootstrap"
+                    else []
+                )
+                if pro_plus_snaps:
+                    ordered_pp = sorted(
+                        pro_plus_snaps,
+                        key=lambda item: (
+                            0
+                            if str(item.get("channel") or "")
+                            .strip()
+                            .lower()
+                            .replace("-", "_")
+                            == "dealer_heatmap_live_gex"
+                            else 1,
+                            _safe_seq(item.get("seq")),
+                        ),
+                    )
+                    for item in ordered_pp:
+                        raw_ts = item.get("ts_utc")
+                        try:
+                            ts_utc = (
+                                parse_utc_ts(raw_ts)
+                                if raw_ts is not None
+                                else (
+                                    self.engine.clock.now_utc()
+                                    or datetime.now(timezone.utc)
+                                )
+                            )
+                        except ValueError:
+                            ts_utc = (
+                                self.engine.clock.now_utc()
+                                or datetime.now(timezone.utc)
+                            )
+                        env = EventEnvelope(
+                            seq=0,
+                            channel=str(item.get("channel") or ""),
+                            ticker=str(item.get("ticker") or ""),
+                            ts_utc=ts_utc,
+                            data=item.get("data")
+                            if isinstance(item.get("data"), dict)
+                            else {},
+                        )
+                        cutover_signals.extend(self.engine.on_event(env))
+
                 for env in buffered:
                     cutover_signals.extend(self.engine.on_event(env))
 
-                if mode != "none" or buffered:
+                if mode != "none" or caps is not None or pro_plus_snaps or buffered:
                     await _invoke_callback(on_update, cutover_signals)
 
                 stop_wait_task = asyncio.create_task(stop_event.wait())
@@ -364,12 +459,14 @@ class ParquetReplayFeed:
         *,
         con: duckdb.DuckDBPyConnection | None = None,
         duck_lock: threading.RLock | None = None,
+        include_pro_plus: bool = True,
     ) -> None:
         self.archive_root = Path(archive_root)
         self.engine = engine
         self.session_date = session_date.strip()
         self.tickers = tuple(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))
         self._chunk_minutes = max(1, int(chunk_minutes))
+        self.include_pro_plus = bool(include_pro_plus)
 
         self._owns_con = con is None
         if con is None:
@@ -430,7 +527,7 @@ class ParquetReplayFeed:
         """Discover session bounds, pre-WS rest_bars_1m warmup, and small REST snapshots."""
         with self._duck_lock:
             con = self._require_con()
-            streams = (
+            streams: tuple[str, ...] = (
                 "rest_bars_1m",
                 "ws_index_price",
                 "ws_stock_trades",
@@ -441,6 +538,11 @@ class ParquetReplayFeed:
                 "rest_chain_greeks",
                 "rest_darkpool_levels",
             )
+            if self.include_pro_plus:
+                streams = streams + (
+                    "rest_dealer_heatmap_live_gex",
+                    "rest_dealer_gex_live",
+                )
             self._globs = {s: self._stream_glob(s) for s in streams}
 
             self._discover_time_bounds(con)
@@ -589,6 +691,53 @@ class ParquetReplayFeed:
                         ts_utc,
                         11,
                         "dealer_gex",
+                        str(tk).strip().upper(),
+                        {"_polled_at": polled_at, "ticker": tk, "data": data},
+                    )
+                )
+
+        hm_live_g = self._globs.get("rest_dealer_heatmap_live_gex")
+        if hm_live_g:
+            rows = con.execute(
+                f"SELECT ticker, _polled_at, data FROM read_parquet(?) WHERE ticker IN ({ph})",
+                [hm_live_g, *tk_list],
+            ).fetchall()
+            for tk, polled_at, data in rows:
+                if not isinstance(data, dict):
+                    continue
+                raw_ts = polled_at or data.get("generated_at")
+                if raw_ts is None:
+                    continue
+                ts_utc = parse_utc_ts(raw_ts)
+                self._rest_events.append(
+                    (
+                        ts_utc,
+                        10,
+                        "dealer_heatmap_live_gex",
+                        str(tk).strip().upper(),
+                        {"_polled_at": polled_at, "ticker": tk, "data": data},
+                    )
+                )
+
+        gex_live_g = self._globs.get("rest_dealer_gex_live")
+        if gex_live_g:
+            rows = con.execute(
+                f"SELECT ticker, _polled_at, data FROM read_parquet(?) WHERE ticker IN ({ph})",
+                [gex_live_g, *tk_list],
+            ).fetchall()
+            for tk, polled_at, data in rows:
+                if not isinstance(data, dict):
+                    continue
+                raw_ts = polled_at or data.get("snapshot_at")
+                if raw_ts is None:
+                    continue
+                ts_utc = parse_utc_ts(raw_ts)
+                # Priority 11 ensures live heatmap at identical _polled_at hydrates surface before live gex orb.
+                self._rest_events.append(
+                    (
+                        ts_utc,
+                        11,
+                        "dealer_gex_live",
                         str(tk).strip().upper(),
                         {"_polled_at": polled_at, "ticker": tk, "data": data},
                     )

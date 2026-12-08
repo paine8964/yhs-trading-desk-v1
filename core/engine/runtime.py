@@ -31,6 +31,7 @@ from core.market_bars.vwap import SpxVwapCalculator
 from core.options_math.bsm import bsm_greeks, estimate_forward_and_atm_iv, tau_years_act365
 from core.options_math.expected_move import ExpectedMoveTracker
 from core.options_math.gex import GexFusionEngine
+from core.options_math.spatial_field import SpatialFieldEngine
 
 DEFAULT_ATM_IV = 0.25
 MIN_FLOW_VWAP_PREM_USD = 1000.0
@@ -314,10 +315,39 @@ class _DarkPoolPlugin:
         }
 
 
+class _SpatialFieldPlugin:
+    plugin_id = "spatial_field"
+
+    def __init__(
+        self,
+        spatial_field: SpatialFieldEngine,
+        get_darkpool_levels_cb: Callable[
+            [str, float | None, float | None], list[dict[str, Any]]
+        ],
+    ) -> None:
+        self._spatial_field = spatial_field
+        self._get_darkpool_levels = get_darkpool_levels_cb
+
+    def reset(self) -> None:
+        self._spatial_field.reset()
+
+    def snapshot(self, ticker: str, params: dict[str, Any]) -> dict[str, Any]:
+        norm = ticker.strip().upper() or "SPX"
+        spot = params.get("spot")
+        ratio = params.get("spx_spy_ratio")
+        levels = self._get_darkpool_levels(norm, spot, ratio)
+        return self._spatial_field.snapshot(norm, darkpool_levels=levels)
+
+
 class CoreEngine:
     """Thread-safe causal analytics runtime decoupling Live/Replay feeds from Layer-1 plugins."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        spatial_track_mode: str = "auto",
+        enable_spatial_field_overlay: bool = False,
+    ) -> None:
         self._lock = threading.RLock()
         self.clock = CausalClock()
         self.bars = MultiTfBarAggregator()
@@ -325,6 +355,7 @@ class CoreEngine:
         self.gex = GexFusionEngine()
         self.flow_ladder = SpxFlowLadderEngine()
         self.darkpool = DarkPoolLevelsEngine()
+        self.spatial_field = SpatialFieldEngine(track_mode=spatial_track_mode)
         self._em_trackers: dict[str, ExpectedMoveTracker] = {}
         self._flow_vwap_differ = FlowAggregateDiffer(max_size=10_000)
 
@@ -340,6 +371,15 @@ class CoreEngine:
         self.registry.register(_CpNetFlowPlugin(self.flow_ladder))
         self.registry.register(_RightProfilePlugin(self.gex, self.flow_ladder))
         self.registry.register(_DarkPoolPlugin(self.darkpool))
+        if enable_spatial_field_overlay:
+            self.registry.register(
+                _SpatialFieldPlugin(
+                    self.spatial_field,
+                    lambda tk, sp, ratio: self.darkpool.get_levels(
+                        tk, spot=sp, spx_spy_ratio=ratio
+                    ),
+                )
+            )
 
         self._events: deque[SignalEvent] = deque(maxlen=MAX_SIGNAL_EVENTS)
         self.last_applied_seq: int = 0
@@ -359,6 +399,7 @@ class CoreEngine:
             self.clock.reset()
             self.bars.reset()
             self.registry.reset_all()
+            self.spatial_field.reset()
             self._flow_vwap_differ.clear()
             self._events.clear()
             self.last_applied_seq = 0
@@ -471,6 +512,9 @@ class CoreEngine:
             latest_bar = valid_bars[-1]
             self._last_spot[norm_ticker] = float(latest_bar.close)
             self.clock.advance(latest_bar.bar_start_utc)
+            self.spatial_field.on_index_tick(
+                norm_ticker, latest_bar.bar_start_utc, float(latest_bar.close)
+            )
 
     def hydrate_from_bootstrap(self, boot: dict[str, Any]) -> None:
         """Warm-start CoreEngine from Dell `GET /bootstrap/{ticker}` payload with seq cutover."""
@@ -657,6 +701,10 @@ class CoreEngine:
         if "-" in channel or not channel.islower():
             channel = channel.strip().lower().replace("-", "_")
         data = env.data if isinstance(env.data, dict) else {}
+        if channel == "capabilities":
+            self.spatial_field.on_capabilities(data)
+            return []
+
         norm_ticker = env.ticker
         if not norm_ticker:
             norm_ticker = str(data.get("ticker") or "").strip().upper()
@@ -689,6 +737,17 @@ class CoreEngine:
 
         if channel == "dealer_heatmap":
             self._handle_dealer_heatmap(norm_ticker, data, event_ts)
+            return []
+
+        if channel == "dealer_gex_live":
+            self._handle_dealer_gex_live(norm_ticker, data, event_ts)
+            return []
+
+        if channel == "dealer_heatmap_live_gex":
+            self._handle_dealer_heatmap_live_gex(norm_ticker, data, event_ts)
+            return []
+
+        if channel == "dealer_heatmap_live_vex":
             return []
 
         if channel in ("chain_snapshot", "chain_greeks"):
@@ -748,6 +807,7 @@ class CoreEngine:
         self._record_open_0930(norm_ticker, event_ts, price)
         self.bars.on_tick(norm_ticker, event_ts, price, 0, return_copy=False)
         self.vwap.on_index_tick(norm_ticker, event_ts, price)
+        self.spatial_field.on_index_tick(norm_ticker, event_ts, price)
 
     def _apply_stock_trade_unlocked(
         self, norm_ticker: str, event_ts: datetime, price: float, size: int
@@ -819,6 +879,7 @@ class CoreEngine:
             flow_record,
             delta_lookup=self._lookup_spx_delta,
         )
+        self.spatial_field.on_flow(flow_record, event_ts=event_ts)
 
         if spot is None:
             return
@@ -889,11 +950,11 @@ class CoreEngine:
         self._flow_bsm_cache[key] = delta_val
         return delta_val
 
-    def _handle_dealer_gex(
+    def _parse_dealer_gex_snapshot(
         self, norm_ticker: str, data: dict[str, Any], event_ts: datetime
-    ) -> list[SignalEvent]:
+    ) -> DealerGexSnapshot | None:
         if not norm_ticker:
-            return []
+            return None
         inner = data.get("data") if isinstance(data.get("data"), dict) else data
         summary = inner.get("summary") if isinstance(inner.get("summary"), dict) else inner
 
@@ -901,10 +962,11 @@ class CoreEngine:
             _finite_pos(inner.get("spot_usd"))
             or _finite_pos(summary.get("spot_usd"))
             or _finite_pos(summary.get("underlying_price_usd"))
+            or _finite_pos(data.get("spot_usd"))
             or self._last_spot.get(norm_ticker)
         )
         if spot is None:
-            return []
+            return None
 
         raw_strikes = inner.get("strikes") or []
         nodes: list[DealerGexNode] = []
@@ -926,7 +988,7 @@ class CoreEngine:
                     )
                 )
 
-        snap = DealerGexSnapshot(
+        return DealerGexSnapshot(
             ticker=norm_ticker,
             snapshot_at_utc=event_ts,
             spot_usd=spot,
@@ -939,20 +1001,40 @@ class CoreEngine:
             major_negative_strike_usd=_finite_pos(summary.get("major_negative_strike_usd")),
             strikes=nodes,
         )
+
+    def _handle_dealer_gex(
+        self, norm_ticker: str, data: dict[str, Any], event_ts: datetime
+    ) -> list[SignalEvent]:
+        snap = self._parse_dealer_gex_snapshot(norm_ticker, data, event_ts)
+        if snap is None:
+            return []
         _, sigs = self.gex.on_dealer_gex(snap)
+        self.spatial_field.on_dealer_gex(snap)
         for sig in sigs:
             self._events.append(sig)
         return sigs
 
-    def _handle_dealer_heatmap(
+    def _handle_dealer_gex_live(
         self, norm_ticker: str, data: dict[str, Any], event_ts: datetime
     ) -> None:
+        snap = self._parse_dealer_gex_snapshot(norm_ticker, data, event_ts)
+        if snap is None:
+            return
+        self.spatial_field.on_dealer_gex_live(snap)
+
+    def _parse_dealer_heatmap_snapshot(
+        self, norm_ticker: str, data: dict[str, Any], event_ts: datetime
+    ) -> DealerHeatmapSnapshot | None:
         if not norm_ticker:
-            return
+            return None
         inner = data.get("data") if isinstance(data.get("data"), dict) else data
-        spot = _finite_pos(inner.get("spot_usd")) or self._last_spot.get(norm_ticker)
+        spot = (
+            _finite_pos(inner.get("spot_usd"))
+            or _finite_pos(data.get("spot_usd"))
+            or self._last_spot.get(norm_ticker)
+        )
         if spot is None:
-            return
+            return None
 
         raw_exps = inner.get("expirations") or []
         exps: list[date] = []
@@ -960,14 +1042,19 @@ class CoreEngine:
             for e in raw_exps:
                 exps.append(_parse_date(e, event_ts))
 
-        raw_cells = inner.get("cells") or []
         cells: list[DealerHeatmapCell] = []
-        if isinstance(raw_cells, list):
+        raw_cells = inner.get("cells")
+        if isinstance(raw_cells, list) and raw_cells:
             for c in raw_cells:
                 if not isinstance(c, dict):
                     continue
                 k_val = _finite_pos(c.get("strike_usd"))
-                gex_val = _finite_float(c.get("net_dealer_gex_usd"))
+                raw_gex = (
+                    c.get("net_dealer_gex_usd")
+                    if c.get("net_dealer_gex_usd") is not None
+                    else c.get("net_usd")
+                )
+                gex_val = _finite_float(raw_gex)
                 if k_val is None or gex_val is None:
                     continue
                 cells.append(
@@ -977,18 +1064,64 @@ class CoreEngine:
                         net_dealer_gex_usd=gex_val,
                     )
                 )
+        else:
+            raw_strikes = inner.get("strikes_usd")
+            raw_net = inner.get("net_usd")
+            if isinstance(raw_strikes, list) and isinstance(raw_net, list) and exps:
+                is_2d_strikes = any(isinstance(row, list) for row in raw_strikes)
+                for exp_idx, exp_date in enumerate(exps):
+                    if exp_idx >= len(raw_net):
+                        break
+                    net_row = raw_net[exp_idx]
+                    if not isinstance(net_row, list):
+                        continue
+                    if is_2d_strikes:
+                        if exp_idx >= len(raw_strikes) or not isinstance(
+                            raw_strikes[exp_idx], list
+                        ):
+                            continue
+                        strike_row = raw_strikes[exp_idx]
+                    else:
+                        strike_row = raw_strikes
+                    for raw_k, raw_g in zip(strike_row, net_row):
+                        k_val = _finite_pos(raw_k)
+                        gex_val = _finite_float(raw_g)
+                        if k_val is None or gex_val is None:
+                            continue
+                        cells.append(
+                            DealerHeatmapCell(
+                                strike_usd=k_val,
+                                expiration=exp_date,
+                                net_dealer_gex_usd=gex_val,
+                            )
+                        )
 
         if not cells:
-            return
-        self.gex.on_dealer_heatmap(
-            DealerHeatmapSnapshot(
-                ticker=norm_ticker,
-                generated_at_utc=event_ts,
-                spot_usd=spot,
-                expirations=exps,
-                cells=cells,
-            )
+            return None
+        return DealerHeatmapSnapshot(
+            ticker=norm_ticker,
+            generated_at_utc=event_ts,
+            spot_usd=spot,
+            expirations=exps,
+            cells=cells,
         )
+
+    def _handle_dealer_heatmap(
+        self, norm_ticker: str, data: dict[str, Any], event_ts: datetime
+    ) -> None:
+        snap = self._parse_dealer_heatmap_snapshot(norm_ticker, data, event_ts)
+        if snap is None:
+            return
+        self.gex.on_dealer_heatmap(snap)
+        self.spatial_field.on_dealer_heatmap(snap)
+
+    def _handle_dealer_heatmap_live_gex(
+        self, norm_ticker: str, data: dict[str, Any], event_ts: datetime
+    ) -> None:
+        snap = self._parse_dealer_heatmap_snapshot(norm_ticker, data, event_ts)
+        if snap is None:
+            return
+        self.spatial_field.on_dealer_heatmap_live_gex(snap)
 
     def _handle_chain(
         self,
@@ -1085,8 +1218,11 @@ class CoreEngine:
             contracts=contracts,
         )
 
+        forward: float | None = None
+        atm_iv: float | None = None
+        synced: bool | None = None
         if is_0dte or norm_ticker == "SPX":
-            _, atm_iv, synced = estimate_forward_and_atm_iv(chain_gen, tau)
+            forward, atm_iv, synced = estimate_forward_and_atm_iv(chain_gen, tau)
             if synced and atm_iv is not None and atm_iv > 0.0:
                 self._latest_atm_iv[norm_ticker] = atm_iv
                 if update_em:
@@ -1099,6 +1235,33 @@ class CoreEngine:
                     )
 
         self.gex.on_chain(chain_gen, tau)
+        self.spatial_field.on_chain(
+            chain_gen,
+            tau,
+            sec_to_close,
+            forward=forward,
+            atm_iv=atm_iv,
+            synced=synced,
+        )
+
+    def get_spatial_field(self, ticker: str = "SPX") -> dict[str, Any]:
+        """Return a thread-safe, JSON-ready spatial_field.v1 snapshot for ticker."""
+        norm_ticker = ticker.strip().upper() if ticker else "SPX"
+        if not norm_ticker:
+            norm_ticker = "SPX"
+        with self._lock:
+            spot = self._last_spot.get(norm_ticker)
+            if spot is None:
+                bars = self.bars.get_bars(norm_ticker, 1)
+                if bars:
+                    spot = bars[-1].close
+            if spot is None:
+                gex_state = self.gex.latest(norm_ticker)
+                if gex_state is not None:
+                    spot = gex_state.spot_usd
+            ratio = self.vwap.latest_spx_spy_ratio()
+            levels = self.darkpool.get_levels(norm_ticker, spot=spot, spx_spy_ratio=ratio)
+            return self.spatial_field.snapshot(norm_ticker, darkpool_levels=levels)
 
     def get_state(
         self,
@@ -1219,17 +1382,29 @@ def _extract_channel_ts(
 
     inner = data.get("data") if isinstance(data.get("data"), dict) else data
     candidates: tuple[Any, ...]
-    if channel == "dealer_gex":
+    if channel in ("dealer_gex", "dealer_gex_live"):
         candidates = (
             inner.get("snapshot_at"),
             data.get("snapshot_at"),
             data.get("_polled_at"),
         )
-    elif channel == "dealer_heatmap":
+    elif channel in (
+        "dealer_heatmap",
+        "dealer_heatmap_live_gex",
+        "dealer_heatmap_live_vex",
+    ):
         candidates = (
             inner.get("generated_at"),
             data.get("generated_at"),
             data.get("_polled_at"),
+        )
+    elif channel == "capabilities":
+        candidates = (
+            inner.get("generated_at"),
+            data.get("generated_at"),
+            inner.get("ts_utc"),
+            data.get("ts_utc"),
+            data.get("as_of"),
         )
     elif channel in ("chain_snapshot", "chain_greeks"):
         candidates = (
