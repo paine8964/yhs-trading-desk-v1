@@ -1171,3 +1171,526 @@ async def test_eod_archiver_converts_nested_heatmap_live_matrices_to_parquet_v2(
     finally:
         con.close()
 
+
+@pytest.mark.asyncio
+async def test_relay_pro_plus_channels_snapshots_today_and_bootstrap_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from websockets.datastructures import Headers
+    from websockets.http11 import Request
+    from collector.config import today_et_str
+    from collector.relay import ThinRelayHub
+
+    for k in ("DATA_DIR", "RELAY_TOKEN", "RELAY_BOOTSTRAP_ENABLED", "PRO_PLUS_MODE", "PRO_PLUS_TICKERS"):
+        monkeypatch.delenv(k, raising=False)
+
+    env_file = tmp_path / "relay.env"
+    env_file.write_text(
+        f"YHS_WS_API_KEY=sk_live_w\nYHS_REST_API_KEY=sk_live_r\n"
+        f"DATA_DIR={tmp_path.as_posix()}\n"
+        f"RELAY_BOOTSTRAP_ENABLED=true\n"
+        f"PRO_PLUS_MODE=auto\n"
+        f"PRO_PLUS_TICKERS=SPX,TSLA\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(env_file)
+    session_date = today_et_str()
+    raw_dir = tmp_path / "raw" / session_date
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    pro_plus_streams = (
+        "rest_dealer_gex_live",
+        "rest_dealer_heatmap_live_gex",
+        "rest_dealer_heatmap_live_vex",
+        "rest_dealer_gex_history_1m",
+    )
+    for stream in pro_plus_streams:
+        (raw_dir / f"{stream}.jsonl").write_text(
+            json.dumps({"ticker": "SPX", "stream": stream}) + "\n", encoding="utf-8"
+        )
+
+    hub = ThinRelayHub(cfg)
+
+    r_boot_before = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/bootstrap/SPX", headers=Headers()),
+    )
+    assert r_boot_before is not None and r_boot_before.status_code == 200
+    boot_before_keys = set(json.loads(r_boot_before.body.decode("utf-8")).keys())
+
+    # Publish all 3 Pro+ live channels, including large nested heatmap matrices
+    hub.publish(
+        "dealer_gex_live",
+        {"ticker": "SPX", "metric": "gex", "data": {"net_gex_usd": 4_200_000.0}},
+        ticker="SPX",
+    )
+    hub.publish(
+        "dealer_heatmap_live_gex",
+        {
+            "ticker": "SPX",
+            "metric": "gex",
+            "data": {
+                "sentinel": "HEAVY_HEATMAP_GEX_MATRIX",
+                "expirations": [session_date],
+                "strikes_usd": [[6000.0 + i for i in range(100)]],
+                "net_usd": [[float(i) for i in range(100)]],
+            },
+        },
+        ticker="SPX",
+    )
+    hub.publish(
+        "dealer_heatmap_live_vex",
+        {
+            "ticker": "SPX",
+            "metric": "vex",
+            "data": {
+                "sentinel": "HEAVY_HEATMAP_VEX_MATRIX",
+                "expirations": [session_date],
+                "strikes_usd": [[6000.0 + i for i in range(100)]],
+                "net_usd": [[float(i) for i in range(100)]],
+            },
+        },
+        ticker="SPX",
+    )
+
+    # All 3 Pro+ channels appear in GET /snapshots
+    r_snaps = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/snapshots", headers=Headers()),
+    )
+    assert r_snaps is not None and r_snaps.status_code == 200
+    snaps_body = json.loads(r_snaps.body.decode("utf-8"))
+    snap_channels = {item["channel"] for item in snaps_body["snapshots"]}
+    assert {
+        "dealer_gex_live",
+        "dealer_heatmap_live_gex",
+        "dealer_heatmap_live_vex",
+    }.issubset(snap_channels)
+
+    # All 4 new Pro+ streams are accepted by GET /today/{stream}
+    for stream in pro_plus_streams:
+        r_today = await hub._process_request(
+            None,  # type: ignore[arg-type]
+            Request(path=f"/today/{stream}?tail=5", headers=Headers()),
+        )
+        assert r_today is not None
+        assert r_today.status_code == 200, f"Expected 200 for /today/{stream}"
+        assert stream in r_today.body.decode("utf-8")
+
+    # GET /bootstrap/SPX payload remains untouched and isolated (<2MB invariant)
+    r_boot_after = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/bootstrap/SPX", headers=Headers()),
+    )
+    assert r_boot_after is not None and r_boot_after.status_code == 200
+    boot_after_raw = r_boot_after.body.decode("utf-8")
+    boot_after = json.loads(boot_after_raw)
+    assert set(boot_after.keys()) == boot_before_keys
+    assert boot_after["latest_heatmap"] is None
+    assert boot_after["dealer_gex_history"] == []
+    assert "HEAVY_HEATMAP_GEX_MATRIX" not in boot_after_raw
+    assert "HEAVY_HEATMAP_VEX_MATRIX" not in boot_after_raw
+
+    # Default /capabilities fallback when capabilities_provider is None
+    r_caps_default = await hub._process_request(
+        None,  # type: ignore[arg-type]
+        Request(path="/capabilities", headers=Headers()),
+    )
+    assert r_caps_default is not None and r_caps_default.status_code == 200
+    caps_default = json.loads(r_caps_default.body.decode("utf-8"))
+    assert caps_default["pro_plus"]["channels"] == {
+        "dealer_gex_live": "disabled",
+        "dealer_heatmap_live_gex": "disabled",
+        "dealer_heatmap_live_vex": "disabled",
+        "dealer_gex_history_1m": "disabled",
+    }
+    assert caps_default["pro_plus"]["today_0dte_eligible"] == {
+        "SPX": None,
+        "TSLA": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_relay_capabilities_and_health_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from websockets.datastructures import Headers
+    from websockets.http11 import Request
+    import collector.pro_plus_poller as poller_mod
+    from collector.eod_archiver import EodArchiver
+    from collector.main import build_capabilities_snapshot
+    from collector.pro_plus_poller import ProPlusPoller
+    from collector.relay import ThinRelayHub
+
+    for k in (
+        "DATA_DIR",
+        "RELAY_TOKEN",
+        "PRO_PLUS_MODE",
+        "PRO_PLUS_TICKERS",
+        "PRO_PLUS_MIN_QUOTA_RESERVE",
+        "PRO_PLUS_EOD_HISTORY_1M_ENABLED",
+        "PRO_PLUS_EOD_HISTORY_1M_TICKERS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    env_file = tmp_path / "caps.env"
+    env_file.write_text(
+        f"YHS_WS_API_KEY=sk_live_w\nYHS_REST_API_KEY=sk_live_r\n"
+        f"DATA_DIR={tmp_path.as_posix()}\n"
+        f"RELAY_TOKEN=secret-tok\n"
+        f"PRO_PLUS_MODE=auto\n"
+        f"PRO_PLUS_TICKERS=SPX,TSLA\n"
+        f"PRO_PLUS_MIN_QUOTA_RESERVE=15000\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(env_file)
+    rest = YhsRestClient(cfg)
+    rest.seed_from_discover(
+        {
+            "quota": {"monthly_limit": 100000, "monthly_remaining": 94381},
+            "capabilities_detail": [
+                {"command": "derived.dealer_gex_live", "available": True},
+                {"command": "derived.dealer_heatmap_live", "available": True},
+                {"command": "derived.dealer_gex_history_1m", "available": True},
+            ],
+        }
+    )
+
+    monkeypatch.setattr(poller_mod, "today_et_str", lambda: "2026-12-08")
+    poller = ProPlusPoller(cfg, rest)
+    archiver = EodArchiver(
+        cfg, rest, expirations_provider=poller.get_session_expirations
+    )
+    hub = ThinRelayHub(
+        cfg,
+        capabilities_provider=lambda: build_capabilities_snapshot(
+            cfg, rest, poller, archiver
+        ),
+    )
+
+    try:
+        # Enforce RELAY_TOKEN auth on /capabilities (HTTP 401 without / wrong token)
+        r_unauth = await hub._process_request(
+            None,  # type: ignore[arg-type]
+            Request(path="/capabilities", headers=Headers()),
+        )
+        assert r_unauth is not None and r_unauth.status_code == 401
+
+        r_wrong = await hub._process_request(
+            None,  # type: ignore[arg-type]
+            Request(
+                path="/capabilities",
+                headers=Headers([("Authorization", "Bearer wrong-tok")]),
+            ),
+        )
+        assert r_wrong is not None and r_wrong.status_code == 401
+
+        # Before first probe: today_0dte_eligible entries are explicitly None
+        auth_headers = Headers([("Authorization", "Bearer secret-tok")])
+        r_caps_pre = await hub._process_request(
+            None,  # type: ignore[arg-type]
+            Request(path="/capabilities", headers=auth_headers),
+        )
+        assert r_caps_pre is not None and r_caps_pre.status_code == 200
+        caps_pre = json.loads(r_caps_pre.body.decode("utf-8"))
+        assert caps_pre["pro_plus"]["today_0dte_eligible"] == {
+            "SPX": None,
+            "TSLA": None,
+        }
+
+        # Populate expirations via a heatmap probe: SPX has 0DTE, TSLA does not
+        async def _mock_hm(ticker: str, *, metric: str = "gex") -> RestResult:
+            exps = ["2026-12-08", "2026-12-09"] if ticker == "SPX" else ["2026-12-09"]
+            return RestResult(data={"data": {"ticker": ticker, "expirations": exps}})
+
+        rest.get_dealer_heatmap_live = AsyncMock(side_effect=_mock_hm)  # type: ignore[method-assign]
+        await poller.poll_heatmap_live_once("gex")
+
+        r_caps = await hub._process_request(
+            None,  # type: ignore[arg-type]
+            Request(path="/capabilities", headers=auth_headers),
+        )
+        assert r_caps is not None and r_caps.status_code == 200
+        caps = json.loads(r_caps.body.decode("utf-8"))
+
+        assert set(caps.keys()) == {
+            "session_date",
+            "is_rth",
+            "account",
+            "pro_plus",
+            "ts_utc",
+        }
+        assert isinstance(caps["session_date"], str)
+        assert isinstance(caps["is_rth"], bool)
+        assert isinstance(caps["ts_utc"], str) and caps["ts_utc"].endswith("Z")
+        assert caps["account"] == {
+            "monthly_limit": 100000,
+            "monthly_remaining": 94381,
+            "is_unlimited": False,
+            "pro_plus_min_reserve": 15000,
+        }
+        assert set(caps["pro_plus"].keys()) == {
+            "mode",
+            "tickers",
+            "channels",
+            "today_0dte_eligible",
+        }
+        assert caps["pro_plus"]["mode"] == "auto"
+        assert caps["pro_plus"]["tickers"] == ["SPX", "TSLA"]
+        allowed_states = {"disabled", "active", "paused_quota", "tier_unavailable"}
+        channels = caps["pro_plus"]["channels"]
+        assert set(channels.keys()) == {
+            "dealer_gex_live",
+            "dealer_heatmap_live_gex",
+            "dealer_heatmap_live_vex",
+            "dealer_gex_history_1m",
+        }
+        assert all(v in allowed_states for v in channels.values())
+        assert channels == {
+            "dealer_gex_live": "active",
+            "dealer_heatmap_live_gex": "active",
+            "dealer_heatmap_live_vex": "active",
+            "dealer_gex_history_1m": "active",
+        }
+        assert caps["pro_plus"]["today_0dte_eligible"] == {
+            "SPX": True,
+            "TSLA": False,
+        }
+
+        # GET /health preserves all existing fields AND adds pro_plus_channels
+        r_health = await hub._process_request(
+            None,  # type: ignore[arg-type]
+            Request(path="/health?token=secret-tok", headers=Headers()),
+        )
+        assert r_health is not None and r_health.status_code == 200
+        health = json.loads(r_health.body.decode("utf-8"))
+        for key in (
+            "status",
+            "session_date",
+            "seq",
+            "clients",
+            "published_counts",
+            "dropped_frames",
+            "snapshots_cached",
+            "bootstrap_enabled",
+            "ts_utc",
+        ):
+            assert key in health
+        assert health["status"] == "ok"
+        assert health["pro_plus_channels"] == channels
+    finally:
+        poller.close()
+
+
+@pytest.mark.asyncio
+async def test_main_archive_only_seeds_discover_when_not_convert_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import collector.main as main_mod
+
+    cfg = _make_eod_pro_plus_config(tmp_path, monkeypatch, mode="auto")
+    events: list[str] = []
+
+    class _FakeRest:
+        def __init__(self, _cfg: CollectorConfig) -> None:
+            self.discover = AsyncMock(side_effect=self._do_discover)
+
+        async def _do_discover(self) -> dict:
+            events.append("discover")
+            return {}
+
+        async def __aenter__(self) -> "_FakeRest":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _FakeArchiver:
+        def __init__(self, _cfg: CollectorConfig, _rest: object) -> None:
+            self.archive_session = AsyncMock(side_effect=self._do_archive)
+
+        async def _do_archive(
+            self, target_date: str, *, skip_backfill: bool = False
+        ) -> list[Path]:
+            events.append(f"archive:{target_date}:skip={skip_backfill}")
+            return []
+
+    created_rests: list[_FakeRest] = []
+
+    def _rest_factory(c: CollectorConfig) -> _FakeRest:
+        r = _FakeRest(c)
+        created_rests.append(r)
+        return r
+
+    monkeypatch.setattr(main_mod, "YhsRestClient", _rest_factory)
+    monkeypatch.setattr(main_mod, "EodArchiver", _FakeArchiver)
+
+    # convert_only=False => discover() MUST be awaited once BEFORE archive_session()
+    await main_mod._run_archive_only(cfg, "2026-12-08", convert_only=False)
+    assert created_rests[0].discover.await_count == 1
+    assert events == ["discover", "archive:2026-12-08:skip=False"]
+
+    # convert_only=True => discover() MUST NOT be called
+    events.clear()
+    await main_mod._run_archive_only(cfg, "2026-12-08", convert_only=True)
+    assert created_rests[1].discover.await_count == 0
+    assert events == ["archive:2026-12-08:skip=True"]
+
+
+@pytest.mark.asyncio
+async def test_main_production_and_test_once_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import collector.main as main_mod
+
+    cfg = _make_pro_plus_config(tmp_path, monkeypatch, mode="auto")
+
+    # 1. _run_production: discover() runs BEFORE ProPlusPoller & EodArchiver;
+    #    expirations_provider & capabilities_provider are wired; pro-plus-poller runs.
+    order: list[str] = []
+    captured: dict[str, object] = {}
+
+    class _ProdRest:
+        def __init__(self, _cfg: CollectorConfig) -> None:
+            self.quota_monthly_limit = 100000
+            self.last_quota_remaining = 95000
+
+        async def __aenter__(self) -> "_ProdRest":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def discover(self) -> dict:
+            order.append("discover")
+            return {"quota": {"monthly_limit": 100000, "monthly_remaining": 95000}}
+
+        def is_capability_available(self, _cmd: str) -> bool:
+            return True
+
+        def is_unlimited_quota(self) -> bool:
+            return False
+
+    class _ProdRelay:
+        def __init__(self, _cfg: CollectorConfig, *, capabilities_provider=None) -> None:
+            captured["capabilities_provider"] = capabilities_provider
+
+        async def run(self, stop_event: asyncio.Event) -> None:
+            order.append("relay.run")
+            await stop_event.wait()
+
+    class _ProdIntradayPoller:
+        def __init__(self, _cfg: CollectorConfig, _rest: object, relay=None) -> None:
+            pass
+
+        async def run(self, stop_event: asyncio.Event) -> None:
+            order.append("intraday.run")
+            stop_event.set()
+
+    class _ProdProPlusPoller:
+        def __init__(self, _cfg: CollectorConfig, _rest: object, relay=None) -> None:
+            order.append("pro_plus.__init__")
+            captured["pro_plus_relay"] = relay
+
+        def get_session_expirations(self, _d: str) -> dict[str, set[str]]:
+            return {"SPX": {"2026-12-08"}}
+
+        def get_status(self) -> dict:
+            return {
+                "mode": "auto",
+                "tickers": ["SPX", "TSLA"],
+                "channels": {
+                    "dealer_gex_live": "active",
+                    "dealer_heatmap_live_gex": "active",
+                    "dealer_heatmap_live_vex": "active",
+                },
+                "today_0dte_eligible": {"SPX": True, "TSLA": False},
+            }
+
+        async def run(self, stop_event: asyncio.Event) -> None:
+            order.append("pro_plus.run")
+            await stop_event.wait()
+
+    class _ProdArchiver:
+        def __init__(
+            self, _cfg: CollectorConfig, _rest: object, *, expirations_provider=None
+        ) -> None:
+            order.append("archiver.__init__")
+            captured["expirations_provider"] = expirations_provider
+
+        def get_pro_plus_status(self) -> str:
+            return "active"
+
+        async def run_scheduler(self, stop_event: asyncio.Event) -> None:
+            order.append("archiver.run")
+            await stop_event.wait()
+
+    monkeypatch.setattr(main_mod, "_install_signal_handlers", lambda _ev: None)
+    monkeypatch.setattr(main_mod, "YhsRestClient", _ProdRest)
+    monkeypatch.setattr(main_mod, "ThinRelayHub", _ProdRelay)
+    monkeypatch.setattr(main_mod, "IntradayPoller", _ProdIntradayPoller)
+    monkeypatch.setattr(main_mod, "ProPlusPoller", _ProdProPlusPoller)
+    monkeypatch.setattr(main_mod, "EodArchiver", _ProdArchiver)
+
+    await main_mod._run_production(cfg, rest_only=True, no_relay=False)
+
+    assert order.index("discover") < order.index("pro_plus.__init__")
+    assert order.index("discover") < order.index("archiver.__init__")
+    assert "pro_plus.run" in order
+    assert callable(captured["expirations_provider"])
+    assert captured["expirations_provider"]("2026-12-08") == {"SPX": {"2026-12-08"}}
+    assert callable(captured["capabilities_provider"])
+    caps = captured["capabilities_provider"]()
+    assert caps["pro_plus"]["channels"]["dealer_gex_history_1m"] == "active"
+    assert caps["account"]["monthly_remaining"] == 95000
+
+    # 2. _run_test_once: runs 1-unit get_dealer_gex_live("SPX"), never 10-unit heatmap
+    test_once_calls: list[str] = []
+
+    class _TestOnceRest:
+        def __init__(self, _cfg: CollectorConfig) -> None:
+            pass
+
+        async def __aenter__(self) -> "_TestOnceRest":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def discover(self) -> dict:
+            return {"quota": {"monthly_limit": 100000, "monthly_remaining": 95000, "rpm_limit": 60}}
+
+        def is_capability_available(self, cmd: str) -> bool:
+            return cmd == "derived.dealer_gex_live"
+
+        def is_unlimited_quota(self) -> bool:
+            return False
+
+        async def get_dealer_gex_live(self, ticker: str) -> RestResult:
+            test_once_calls.append(f"gex_live:{ticker}")
+            return RestResult(data={"data": {"ticker": ticker}}, status_code=200)
+
+        async def get_dealer_heatmap_live(self, *args: object, **kwargs: object) -> RestResult:
+            raise AssertionError("heatmap live must never be called in --test-once")
+
+    class _TestOncePoller:
+        def __init__(self, _cfg: CollectorConfig, _rest: object) -> None:
+            pass
+
+        async def _poll_dealer_gex(self, ticker: str, _d: str, _src: str) -> None:
+            test_once_calls.append(f"pro_gex:{ticker}")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(main_mod, "YhsRestClient", _TestOnceRest)
+    monkeypatch.setattr(main_mod, "IntradayPoller", _TestOncePoller)
+
+    await main_mod._run_test_once(cfg, rest_only=True)
+    assert test_once_calls == ["pro_gex:SPX", "gex_live:SPX"]
+
+
+

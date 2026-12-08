@@ -1,10 +1,11 @@
 """Lightweight, non-blocking Thin Relay Data Hub (WS + HTTP on a single port).
 
 Runs alongside the Dell collector with minimal memory (<20 MB overhead):
-  - WS  /relay      : Real-time fan-out of Nightwatch WS & REST snapshot envelopes
-  - GET /health     : Hub health, client count, published/dropped counters
-  - GET /snapshots  : Latest in-memory GEX / Heatmap / Chain Greeks snapshots (0 quota)
-  - GET /today/{s}  : Catch-up lines from today's local JSONL (optional ?tail=N)
+  - WS  /relay        : Real-time fan-out of Nightwatch WS & REST snapshot envelopes
+  - GET /health       : Hub health, client count, published/dropped counters
+  - GET /capabilities : Pro/Pro+ account quota and channel capability contract
+  - GET /snapshots    : Latest in-memory GEX / Heatmap / Chain Greeks snapshots (0 quota)
+  - GET /today/{s}    : Catch-up lines from today's local JSONL (optional ?tail=N)
 
 Fault-isolation guarantee:
   publish() is synchronous, O(1), and never awaits network I/O. Slow or crashed
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from websockets.asyncio.server import ServerConnection, serve
@@ -32,7 +33,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
 from collector.bootstrap_cache import RelayBootstrapCache
-from collector.config import CollectorConfig, today_et_str
+from collector.config import CollectorConfig, is_rth_et, today_et_str
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,9 @@ SNAPSHOT_CHANNELS = frozenset(
         "chain_greeks",
         "chain_snapshot",
         "darkpool_levels",
+        "dealer_gex_live",
+        "dealer_heatmap_live_gex",
+        "dealer_heatmap_live_vex",
     }
 )
 ALLOWED_TODAY_STREAMS = frozenset(
@@ -55,6 +59,10 @@ ALLOWED_TODAY_STREAMS = frozenset(
         "rest_chain_greeks",
         "rest_chain_snapshot",
         "rest_darkpool_levels",
+        "rest_dealer_gex_live",
+        "rest_dealer_heatmap_live_gex",
+        "rest_dealer_heatmap_live_vex",
+        "rest_dealer_gex_history_1m",
     }
 )
 _TODAY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
@@ -105,8 +113,14 @@ class _ClientSub:
 class ThinRelayHub:
     """In-memory bounded pub/sub + single-port WS/HTTP relay for downstream compute."""
 
-    def __init__(self, config: CollectorConfig) -> None:
+    def __init__(
+        self,
+        config: CollectorConfig,
+        *,
+        capabilities_provider: Callable[[], dict[str, Any]] | None = None,
+    ) -> None:
         self._config = config
+        self._capabilities_provider = capabilities_provider
         self._clients: dict[int, _ClientSub] = {}
         self._next_client_id: int = 1
         self._seq: int = 0
@@ -217,6 +231,44 @@ class ThinRelayHub:
         )
         return Response(status.value, status.phrase, headers, raw)
 
+    def _default_capabilities(self) -> dict[str, Any]:
+        return {
+            "session_date": today_et_str(),
+            "is_rth": is_rth_et(),
+            "account": {
+                "monthly_limit": None,
+                "monthly_remaining": None,
+                "is_unlimited": False,
+                "pro_plus_min_reserve": self._config.pro_plus_min_quota_reserve,
+            },
+            "pro_plus": {
+                "mode": self._config.pro_plus_mode,
+                "tickers": list(self._config.pro_plus_tickers),
+                "channels": {
+                    "dealer_gex_live": "disabled",
+                    "dealer_heatmap_live_gex": "disabled",
+                    "dealer_heatmap_live_vex": "disabled",
+                    "dealer_gex_history_1m": "disabled",
+                },
+                "today_0dte_eligible": {
+                    tk: None for tk in self._config.pro_plus_tickers
+                },
+            },
+            "ts_utc": _utc_now_iso().replace("+00:00", "Z"),
+        }
+
+    def _get_capabilities(self) -> dict[str, Any]:
+        if self._capabilities_provider is not None:
+            try:
+                payload = self._capabilities_provider()
+                if isinstance(payload, dict):
+                    return payload
+            except Exception:
+                logger.exception(
+                    "Relay capabilities_provider failed; falling back to default"
+                )
+        return self._default_capabilities()
+
     async def _process_request(
         self, _connection: ServerConnection, request: Request
     ) -> Response | None:
@@ -233,6 +285,14 @@ class ThinRelayHub:
             return None
 
         if path == "/health":
+            caps = self._get_capabilities()
+            pro_plus = caps.get("pro_plus") if isinstance(caps, dict) else None
+            pro_plus_channels = (
+                dict(pro_plus["channels"])
+                if isinstance(pro_plus, dict)
+                and isinstance(pro_plus.get("channels"), dict)
+                else {}
+            )
             return self._json_response(
                 HTTPStatus.OK,
                 {
@@ -244,9 +304,13 @@ class ThinRelayHub:
                     "dropped_frames": self._dropped_frames,
                     "snapshots_cached": len(self._latest_snapshots),
                     "bootstrap_enabled": self._bootstrap is not None,
+                    "pro_plus_channels": pro_plus_channels,
                     "ts_utc": _utc_now_iso(),
                 },
             )
+
+        if path == "/capabilities":
+            return self._json_response(HTTPStatus.OK, self._get_capabilities())
 
         if path == "/snapshots":
             items = list(self._latest_snapshots.values())
@@ -407,7 +471,7 @@ class ThinRelayHub:
             max_size=4 * 1024 * 1024,
         ):
             logger.info(
-                "Thin Relay Data Hub listening on ws://%s:%d/relay (HTTP: /health, /snapshots, /bootstrap/{ticker}, /today/{stream})",
+                "Thin Relay Data Hub listening on ws://%s:%d/relay (HTTP: /health, /capabilities, /snapshots, /bootstrap/{ticker}, /today/{stream})",
                 host,
                 port,
             )

@@ -7,16 +7,67 @@ import asyncio
 import logging
 import signal
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from collector.config import CollectorConfig, load_config, setup_logging, today_et_str
+from collector.config import (
+    CollectorConfig,
+    is_rth_et,
+    load_config,
+    setup_logging,
+    today_et_str,
+)
 from collector.eod_archiver import EodArchiver
 from collector.intraday_poller import IntradayPoller
+from collector.pro_plus_poller import ProPlusPoller
 from collector.relay import ThinRelayHub
 from collector.ws_recorder import DualWsRecorder
 from collector.yhs_rest import YhsRestClient
 
 logger = logging.getLogger(__name__)
+
+
+def build_capabilities_snapshot(
+    config: CollectorConfig,
+    rest: YhsRestClient,
+    pro_plus_poller: ProPlusPoller,
+    archiver: EodArchiver,
+) -> dict[str, Any]:
+    """Assemble the Relay GET /capabilities JSON contract (Spec §5.5)."""
+    poller_status = pro_plus_poller.get_status()
+    poller_channels = poller_status.get("channels", {})
+    raw_0dte = poller_status.get("today_0dte_eligible", {})
+    return {
+        "session_date": today_et_str(),
+        "is_rth": is_rth_et(),
+        "account": {
+            "monthly_limit": rest.quota_monthly_limit,
+            "monthly_remaining": rest.last_quota_remaining,
+            "is_unlimited": rest.is_unlimited_quota(),
+            "pro_plus_min_reserve": config.pro_plus_min_quota_reserve,
+        },
+        "pro_plus": {
+            "mode": poller_status.get("mode", config.pro_plus_mode),
+            "tickers": list(poller_status.get("tickers", config.pro_plus_tickers)),
+            "channels": {
+                "dealer_gex_live": poller_channels.get("dealer_gex_live", "disabled"),
+                "dealer_heatmap_live_gex": poller_channels.get(
+                    "dealer_heatmap_live_gex", "disabled"
+                ),
+                "dealer_heatmap_live_vex": poller_channels.get(
+                    "dealer_heatmap_live_vex", "disabled"
+                ),
+                "dealer_gex_history_1m": archiver.get_pro_plus_status(),
+            },
+            "today_0dte_eligible": {
+                tk: raw_0dte.get(tk) for tk in config.pro_plus_tickers
+            },
+        },
+        "ts_utc": datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z"),
+    }
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -94,6 +145,14 @@ async def _run_test_once(
             quota.get("monthly_limit"),
             quota.get("rpm_limit"),
         )
+        logger.info(
+            "Pro+ /v1/discover status | mode=%s | gex_live=%s | heatmap_live=%s | history_1m=%s | is_unlimited=%s",
+            config.pro_plus_mode,
+            rest.is_capability_available("derived.dealer_gex_live"),
+            rest.is_capability_available("derived.dealer_heatmap_live"),
+            rest.is_capability_available("derived.dealer_gex_history_1m"),
+            rest.is_unlimited_quota(),
+        )
 
         # 2. Verify one snapshot read (SPX dealer-gex)
         poller = IntradayPoller(config, rest)
@@ -102,6 +161,21 @@ async def _run_test_once(
             logger.info("REST SPX dealer-gex snapshot check OK")
         finally:
             poller.close()
+
+        # 2b. Optional Pro+ 1-unit connectivity check (never 10-unit heatmap)
+        if config.pro_plus_mode != "false" and (
+            config.pro_plus_mode == "true"
+            or rest.is_capability_available("derived.dealer_gex_live")
+        ):
+            try:
+                res = await rest.get_dealer_gex_live("SPX")
+                logger.info(
+                    "REST Pro+ SPX dealer-gex/live check OK (status=%s, not_modified=%s)",
+                    res.status_code,
+                    res.not_modified,
+                )
+            except Exception as exc:
+                logger.warning("REST Pro+ SPX dealer-gex/live check failed: %s", exc)
 
         # 3. Verify dedicated WS key + live handshake for 30s unless --rest-only
         if not rest_only:
@@ -123,6 +197,14 @@ async def _run_archive_only(
     config: CollectorConfig, target_date: str, *, convert_only: bool = False
 ) -> None:
     async with YhsRestClient(config) as rest:
+        if not convert_only:
+            try:
+                await rest.discover()
+            except Exception as exc:
+                logger.warning(
+                    "Archive-only /v1/discover failed (%s); continuing with current capability state",
+                    exc,
+                )
         archiver = EodArchiver(config, rest)
         files = await archiver.archive_session(
             target_date, skip_backfill=convert_only
@@ -151,19 +233,48 @@ async def _run_production(
     )
 
     async with YhsRestClient(config) as rest:
-        discover = await rest.discover()
-        quota = discover.get("quota", {})
-        logger.info(
-            "Startup /v1/discover OK | monthly_remaining=%s/%s",
-            quota.get("monthly_remaining"),
-            quota.get("monthly_limit"),
-        )
+        try:
+            discover = await rest.discover()
+            quota = discover.get("quota", {})
+            logger.info(
+                "Startup /v1/discover OK | monthly_remaining=%s/%s | pro_plus_mode=%s | gex_live=%s | heatmap_live=%s | history_1m=%s",
+                quota.get("monthly_remaining"),
+                quota.get("monthly_limit"),
+                config.pro_plus_mode,
+                rest.is_capability_available("derived.dealer_gex_live"),
+                rest.is_capability_available("derived.dealer_heatmap_live"),
+                rest.is_capability_available("derived.dealer_gex_history_1m"),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Startup /v1/discover failed (%s); continuing with current capability state",
+                exc,
+            )
 
-        relay = ThinRelayHub(config) if relay_active else None
+        pro_plus_poller: ProPlusPoller | None = None
+        archiver: EodArchiver | None = None
+
+        def _capabilities_provider() -> dict[str, Any]:
+            assert pro_plus_poller is not None and archiver is not None
+            return build_capabilities_snapshot(config, rest, pro_plus_poller, archiver)
+
+        relay = (
+            ThinRelayHub(config, capabilities_provider=_capabilities_provider)
+            if relay_active
+            else None
+        )
         poller = IntradayPoller(config, rest, relay=relay)
-        archiver = EodArchiver(config, rest)
+        pro_plus_poller = ProPlusPoller(config, rest, relay=relay)
+        archiver = EodArchiver(
+            config,
+            rest,
+            expirations_provider=pro_plus_poller.get_session_expirations,
+        )
         tasks = [
             asyncio.create_task(poller.run(stop_event), name="intraday-poller"),
+            asyncio.create_task(
+                pro_plus_poller.run(stop_event), name="pro-plus-poller"
+            ),
             asyncio.create_task(archiver.run_scheduler(stop_event), name="eod-archiver"),
         ]
         if relay is not None:
