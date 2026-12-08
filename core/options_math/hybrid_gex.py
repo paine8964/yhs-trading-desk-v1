@@ -120,6 +120,44 @@ def _stringify_profile(profile: dict[float, float]) -> dict[str, float]:
     return {str(float(k)): float(v) for k, v in sorted(profile.items())}
 
 
+def hybrid_gex_snapshot_to_dict(snap: HybridGexSnapshot) -> dict[str, Any]:
+    """Serialize HybridGexSnapshot to JSON-ready dict matching Spec §5.4."""
+    return {
+        "ticker": snap.ticker,
+        "as_of_utc": _fmt_utc(snap.as_of_utc),
+        "spot_usd": snap.spot_usd,
+        "track_mode": snap.track_mode,
+        "active_track": snap.active_track,
+        "surface_anchor_as_of_utc": _fmt_utc(snap.surface_anchor_as_of_utc),
+        "orb_anchor_as_of_utc": _fmt_utc(snap.orb_anchor_as_of_utc),
+        "anchor_source": snap.anchor_source,
+        "orb_source": snap.orb_source,
+        "total_gex_usd": snap.total_gex_usd,
+        "orb_total_gex_usd": snap.orb_total_gex_usd,
+        "call_wall": snap.call_wall,
+        "put_wall": snap.put_wall,
+        "king_strike": snap.king_strike,
+        "gamma_flip": snap.gamma_flip,
+        "walls_repaired": snap.walls_repaired,
+        "surface_call_wall": snap.surface_call_wall,
+        "surface_put_wall": snap.surface_put_wall,
+        "surface_gamma_flip": snap.surface_gamma_flip,
+        "regime": snap.regime,
+        "orb_regime": snap.orb_regime,
+        "model_divergence": snap.model_divergence,
+        "hybrid_profile": _stringify_profile(snap.hybrid_profile),
+        "anchor_profile": _stringify_profile(snap.anchor_profile),
+        "flow_delta_profile": _stringify_profile(snap.flow_delta_profile),
+        "dg_dt_60s": _stringify_profile(snap.dg_dt_60s),
+        "dg_dt_300s": _stringify_profile(snap.dg_dt_300s),
+        "total_gex_dg_dt_60s": snap.total_gex_dg_dt_60s,
+        "total_gex_dg_dt_300s": snap.total_gex_dg_dt_300s,
+        "orb_total_gex_dg_dt_60s": snap.orb_total_gex_dg_dt_60s,
+        "orb_total_gex_dg_dt_300s": snap.orb_total_gex_dg_dt_300s,
+        "wall_erosion_flags": list(snap.wall_erosion_flags),
+    }
+
+
 def _select_walls_from_profile(
     profile: dict[float, float], spot: float
 ) -> tuple[float | None, float | None]:
@@ -1269,6 +1307,11 @@ class HybridGexEngine:
             wall_erosion_flags=wall_erosion_flags,
         )
 
+    def latest_ts(self, ticker: str) -> datetime | None:
+        """Return latest causal timestamp observed for ticker, or None."""
+        state = self._tickers.get(_norm_ticker(ticker))
+        return state.last_ts if state is not None else None
+
     def snapshot_dict(
         self,
         ticker: str,
@@ -1288,37 +1331,4 @@ class HybridGexEngine:
         )
         if snap is None:
             return None
-        return {
-            "ticker": snap.ticker,
-            "as_of_utc": _fmt_utc(snap.as_of_utc),
-            "spot_usd": snap.spot_usd,
-            "track_mode": snap.track_mode,
-            "active_track": snap.active_track,
-            "surface_anchor_as_of_utc": _fmt_utc(snap.surface_anchor_as_of_utc),
-            "orb_anchor_as_of_utc": _fmt_utc(snap.orb_anchor_as_of_utc),
-            "anchor_source": snap.anchor_source,
-            "orb_source": snap.orb_source,
-            "total_gex_usd": snap.total_gex_usd,
-            "orb_total_gex_usd": snap.orb_total_gex_usd,
-            "call_wall": snap.call_wall,
-            "put_wall": snap.put_wall,
-            "king_strike": snap.king_strike,
-            "gamma_flip": snap.gamma_flip,
-            "walls_repaired": snap.walls_repaired,
-            "surface_call_wall": snap.surface_call_wall,
-            "surface_put_wall": snap.surface_put_wall,
-            "surface_gamma_flip": snap.surface_gamma_flip,
-            "regime": snap.regime,
-            "orb_regime": snap.orb_regime,
-            "model_divergence": snap.model_divergence,
-            "hybrid_profile": _stringify_profile(snap.hybrid_profile),
-            "anchor_profile": _stringify_profile(snap.anchor_profile),
-            "flow_delta_profile": _stringify_profile(snap.flow_delta_profile),
-            "dg_dt_60s": _stringify_profile(snap.dg_dt_60s),
-            "dg_dt_300s": _stringify_profile(snap.dg_dt_300s),
-            "total_gex_dg_dt_60s": snap.total_gex_dg_dt_60s,
-            "total_gex_dg_dt_300s": snap.total_gex_dg_dt_300s,
-            "orb_total_gex_dg_dt_60s": snap.orb_total_gex_dg_dt_60s,
-            "orb_total_gex_dg_dt_300s": snap.orb_total_gex_dg_dt_300s,
-            "wall_erosion_flags": list(snap.wall_erosion_flags),
-        }
+        return hybrid_gex_snapshot_to_dict(snap)
