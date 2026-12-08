@@ -69,6 +69,9 @@ class YhsRestClient:
         self._client: httpx.AsyncClient | None = None
         self.last_quota_remaining: int | None = None
         self.last_ratelimit_remaining: int | None = None
+        self._discover_loaded: bool = False
+        self.quota_monthly_limit: int | None = None
+        self.discover_capabilities: dict[str, dict[str, Any]] = {}
 
     async def __aenter__(self) -> YhsRestClient:
         self._client = httpx.AsyncClient(
@@ -256,11 +259,65 @@ class YhsRestClient:
         assert res.data is not None
         return res.data["data"]
 
+    def seed_from_discover(self, discover_data: dict[str, Any]) -> None:
+        """Seed quota limits and capability metadata from GET /v1/discover payload."""
+        self._discover_loaded = True
+        quota = discover_data.get("quota")
+        if isinstance(quota, dict):
+            monthly_limit = quota.get("monthly_limit")
+            if isinstance(monthly_limit, int) and not isinstance(monthly_limit, bool):
+                self.quota_monthly_limit = monthly_limit
+            else:
+                self.quota_monthly_limit = None
+
+            monthly_remaining = quota.get("monthly_remaining")
+            if isinstance(monthly_remaining, int) and not isinstance(
+                monthly_remaining, bool
+            ):
+                self.last_quota_remaining = monthly_remaining
+        else:
+            self.quota_monthly_limit = None
+
+        caps: dict[str, dict[str, Any]] = {}
+        detail = discover_data.get("capabilities_detail")
+        if isinstance(detail, list):
+            for entry in detail:
+                if isinstance(entry, dict):
+                    cmd = entry.get("command")
+                    if isinstance(cmd, str) and cmd:
+                        caps[cmd] = dict(entry)
+        else:
+            simple = discover_data.get("capabilities")
+            if isinstance(simple, list):
+                for cmd in simple:
+                    if isinstance(cmd, str) and cmd:
+                        caps[cmd] = {"command": cmd, "available": True}
+        self.discover_capabilities = caps
+
+    def is_capability_available(self, command: str) -> bool:
+        """Return True only if discover reported this command as available."""
+        entry = self.discover_capabilities.get(command)
+        return entry is not None and bool(entry.get("available"))
+
+    def is_unlimited_quota(self) -> bool:
+        """Return True only after discover confirms no finite monthly quota limit."""
+        return self._discover_loaded and self.quota_monthly_limit is None
+
+    def has_quota_headroom(self, min_reserve: int) -> bool:
+        """Check whether remaining monthly quota stays at or above min_reserve."""
+        if self.is_unlimited_quota():
+            return True
+        if self.last_quota_remaining is None:
+            return True
+        return self.last_quota_remaining >= min_reserve
+
     async def discover(self) -> dict[str, Any]:
         """Call GET /v1/discover (0 units) using REST key."""
         res = await self.request_json("GET", "/v1/discover")
         assert res.data is not None
-        return res.data["data"]
+        data = res.data["data"]
+        self.seed_from_discover(data)
+        return data
 
     async def get_dealer_gex_snapshot(self, ticker: str) -> RestResult:
         return await self.request_json(
@@ -275,6 +332,86 @@ class YhsRestClient:
             f"/v1/derived/heatmap/{ticker}/snapshot",
             use_etag=True,
         )
+
+    async def get_dealer_gex_live(self, ticker: str) -> RestResult:
+        """Fetch Pro+ live dealer GEX (1 unit, 0 on 304)."""
+        return await self.request_json(
+            "GET",
+            f"/v1/derived/dealer-gex/{ticker}/live",
+            use_etag=True,
+        )
+
+    async def get_dealer_heatmap_live(
+        self, ticker: str, *, metric: str = "gex"
+    ) -> RestResult:
+        """Fetch Pro+ live dealer heatmap for metric 'gex' or 'vex' (10 units, 0 on 304)."""
+        if metric not in ("gex", "vex"):
+            raise ValueError(f"Unsupported heatmap metric: {metric!r}")
+        return await self.request_json(
+            "GET",
+            f"/v1/derived/heatmap/{ticker}/live",
+            params={"metric": metric},
+            use_etag=True,
+        )
+
+    async def get_dealer_gex_history_1m(
+        self,
+        ticker: str,
+        session_date: str,
+        *,
+        min_quota_reserve: int | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch all 1m dealer GEX history pages for a session_date.
+
+        Returns list of minute rows ([] on 404 non-0DTE day), or None if aborted
+        before a page because remaining quota dropped below min_quota_reserve.
+        """
+        all_rows: list[dict[str, Any]] = []
+        cursor: str | None = None
+
+        while True:
+            if min_quota_reserve is not None and not self.has_quota_headroom(
+                min_quota_reserve
+            ):
+                return None
+
+            params: dict[str, Any] = {"session_date": session_date}
+            if cursor:
+                params["cursor"] = cursor
+
+            try:
+                res = await self.request_json(
+                    "GET",
+                    f"/v1/derived/dealer-gex/{ticker}/history-1m",
+                    params=params,
+                )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    return []
+                raise
+
+            assert res.data is not None
+            data = res.data.get("data")
+            if isinstance(data, list):
+                all_rows.extend(data)
+                cursor = self._extract_next_cursor(res.data, {})
+            elif isinstance(data, dict):
+                raw_rows = (
+                    data.get("rows")
+                    or data.get("items")
+                    or data.get("minutes")
+                    or []
+                )
+                if isinstance(raw_rows, list):
+                    all_rows.extend(raw_rows)
+                cursor = self._extract_next_cursor(res.data, data)
+            else:
+                cursor = self._extract_next_cursor(res.data, {})
+
+            if not cursor:
+                break
+
+        return all_rows
 
     @staticmethod
     def _extract_next_cursor(
