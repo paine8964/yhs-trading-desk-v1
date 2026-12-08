@@ -283,3 +283,113 @@ class SessionQualityReport:
     bars_1m_count: int
     index_tick_count: int
     is_complete_rth: bool
+
+
+@dataclass(frozen=True)
+class RndDensityPoint:
+    """Single strike point on the risk-neutral probability density curve."""
+
+    strike: float
+    pdf: float
+    cdf: float
+
+
+@dataclass(frozen=True)
+class RndConeSnapshot:
+    """Model-free PAVA Breeden-Litzenberger (or BSM fallback) RND probability cone snapshot."""
+
+    ticker: str
+    as_of_utc: datetime
+    method: str
+    spot_usd: float
+    forward_usd: float
+    atm_iv: float | None
+    interior_mass: float
+    p05: float
+    p16: float
+    p25: float
+    p50: float
+    p75: float
+    p84: float
+    p95: float
+    mode_strike: float
+    mode_strike_grid: float
+    is_bimodal: bool
+    secondary_mode_strike: float | None
+    rnd_mean: float
+    rnd_std: float
+    rnd_skew: float
+    rnd_excess_kurtosis: float
+    left_wing_1s: float
+    right_wing_1s: float
+    tail_asymmetry_pts: float
+    density_curve: list[RndDensityPoint] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class HybridGexSnapshot:
+    """Dual-track Hybrid Live GEX terrain snapshot with deformation rates and wall flags."""
+
+    ticker: str
+    as_of_utc: datetime
+    spot_usd: float
+    track_mode: str
+    active_track: str
+    surface_anchor_as_of_utc: datetime | None = None
+    orb_anchor_as_of_utc: datetime | None = None
+    anchor_source: str = "none"
+    orb_source: str = "none"
+    total_gex_usd: float = 0.0
+    orb_total_gex_usd: float | None = None
+    call_wall: float | None = None
+    put_wall: float | None = None
+    king_strike: float | None = None
+    gamma_flip: float | None = None
+    walls_repaired: bool = False
+    surface_call_wall: float | None = None
+    surface_put_wall: float | None = None
+    surface_gamma_flip: float | None = None
+    regime: str = "neutral"
+    orb_regime: str = "neutral"
+    model_divergence: bool = False
+    hybrid_profile: dict[float, float] = field(default_factory=dict)
+    anchor_profile: dict[float, float] = field(default_factory=dict)
+    flow_delta_profile: dict[float, float] = field(default_factory=dict)
+    dg_dt_60s: dict[float, float] = field(default_factory=dict)
+    dg_dt_300s: dict[float, float] = field(default_factory=dict)
+    total_gex_dg_dt_60s: float | None = None
+    total_gex_dg_dt_300s: float | None = None
+    orb_total_gex_dg_dt_60s: float | None = None
+    orb_total_gex_dg_dt_300s: float | None = None
+    wall_erosion_flags: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class SpatialSynthesis:
+    """Synthesized geometric alignment between Hybrid GEX terrain and RND probability cone."""
+
+    spot_rnd_percentile: float | None = None
+    pinning_alignment_pts: float | None = None
+    pinning_resonance: str = "none"
+    dist_to_call_wall_pts: float | None = None
+    dist_to_put_wall_pts: float | None = None
+    dist_to_flip_pts: float | None = None
+    asymmetry_ratio: float | None = None
+    nearest_darkpool_usd: float | None = None
+    potential_regime: str = "neutral"
+
+
+@dataclass(frozen=True)
+class SpatialFieldSnapshot:
+    """Versioned Spatial Potential Field v1 unified state snapshot."""
+
+    schema_version: str
+    ticker: str
+    as_of_utc: datetime | None
+    spot_usd: float | None
+    track_mode: str
+    active_track: str
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    hybrid_gex: HybridGexSnapshot | None = None
+    rnd_cone: dict[str, Any] = field(default_factory=dict)
+    synthesis: SpatialSynthesis | None = None
