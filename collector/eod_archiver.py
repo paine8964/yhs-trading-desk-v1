@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import duckdb
 import httpx
@@ -24,6 +25,9 @@ from collector.yhs_rest import YhsRestClient
 
 logger = logging.getLogger(__name__)
 
+HISTORY_1M_DISCOVER_COMMAND = "derived.dealer_gex_history_1m"
+HISTORY_1M_QUOTA_BUFFER = 100
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -32,10 +36,45 @@ def _utc_now_iso() -> str:
 class EodArchiver:
     """Backfills EOD REST data and converts daily JSONL files to ZSTD Parquet via DuckDB."""
 
-    def __init__(self, config: CollectorConfig, rest_client: YhsRestClient) -> None:
+    def __init__(
+        self,
+        config: CollectorConfig,
+        rest_client: YhsRestClient,
+        *,
+        expirations_provider: Callable[[str], dict[str, set[str]]] | None = None,
+    ) -> None:
         self._config = config
         self._rest = rest_client
+        self._expirations_provider = expirations_provider
         self._completed_dates: set[str] = set()
+        self._history_1m_tier_latched: bool = False
+        self._history_1m_quota_paused: bool = False
+        self._history_1m_status: str = self.get_pro_plus_status()
+
+    def get_pro_plus_status(self) -> str:
+        """Return closed-enum Pro+ status for EOD 1m Dealer GEX backfill."""
+        if (
+            not self._config.pro_plus_eod_history_1m_enabled
+            or self._config.pro_plus_mode == "false"
+        ):
+            self._history_1m_status = "disabled"
+            return "disabled"
+        if self._history_1m_tier_latched:
+            self._history_1m_status = "tier_unavailable"
+            return "tier_unavailable"
+        if (
+            self._config.pro_plus_mode == "auto"
+            and not self._rest.is_capability_available(HISTORY_1M_DISCOVER_COMMAND)
+        ):
+            self._history_1m_status = "tier_unavailable"
+            return "tier_unavailable"
+        if self._history_1m_quota_paused or not self._rest.has_quota_headroom(
+            self._config.pro_plus_min_quota_reserve + HISTORY_1M_QUOTA_BUFFER
+        ):
+            self._history_1m_status = "paused_quota"
+            return "paused_quota"
+        self._history_1m_status = "active"
+        return "active"
 
     async def run_scheduler(self, stop_event: asyncio.Event) -> None:
         """Wait for 16:20 ET on weekdays and run archival once per session date."""
@@ -81,6 +120,15 @@ class EodArchiver:
         if not skip_backfill:
             await self._backfill_bars_1m(target_date)
             await self._backfill_volatility(target_date)
+            try:
+                await self._backfill_dealer_gex_history_1m(target_date)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Pro+ 1m Dealer GEX backfill failed for %s; continuing EOD archival",
+                    target_date,
+                )
 
         # Run DuckDB conversion in a worker thread so the event loop stays responsive
         archived_items = await asyncio.to_thread(
@@ -199,6 +247,205 @@ class EodArchiver:
         finally:
             stats_writer.close()
             term_writer.close()
+
+    def _local_heatmap_expirations(
+        self, session_date: str, ticker: str
+    ) -> set[str] | None:
+        """Scan local raw heatmap JSONL files for known expirations of ``ticker``."""
+        raw_dir = self._config.data_dir / "raw" / session_date
+        target_ticker = ticker.upper()
+        for filename in (
+            "rest_dealer_heatmap_live_gex.jsonl",
+            "rest_dealer_heatmap.jsonl",
+        ):
+            path = raw_dir / filename
+            if not path.exists():
+                continue
+            found: set[str] = set()
+            try:
+                with path.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            row = json.loads(stripped)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        data = row.get("data")
+                        row_ticker = row.get("ticker")
+                        if not isinstance(row_ticker, str) and isinstance(data, dict):
+                            row_ticker = data.get("ticker")
+                        if (
+                            not isinstance(row_ticker, str)
+                            or row_ticker.strip().upper() != target_ticker
+                        ):
+                            continue
+                        raw_exps = (
+                            data.get("expirations")
+                            if isinstance(data, dict)
+                            else None
+                        )
+                        if not isinstance(raw_exps, list):
+                            raw_exps = row.get("expirations")
+                        if isinstance(raw_exps, list):
+                            for exp in raw_exps:
+                                if exp:
+                                    found.add(str(exp).strip())
+            except OSError as exc:
+                logger.debug("Failed reading local heatmap %s: %s", path, exc)
+                continue
+            if found:
+                return found
+        return None
+
+    async def _backfill_dealer_gex_history_1m(self, session_date: str) -> None:
+        """Backfill Pro+ 1m official Dealer GEX ground truth for 0DTE tickers."""
+        if (
+            not self._config.pro_plus_eod_history_1m_enabled
+            or self._config.pro_plus_mode == "false"
+        ):
+            self._history_1m_status = "disabled"
+            return
+        if self._history_1m_tier_latched or (
+            self._config.pro_plus_mode == "auto"
+            and not self._rest.is_capability_available(HISTORY_1M_DISCOVER_COMMAND)
+        ):
+            self._history_1m_status = "tier_unavailable"
+            return
+
+        reserve = self._config.pro_plus_min_quota_reserve
+        required_headroom = reserve + HISTORY_1M_QUOTA_BUFFER
+        if not self._rest.has_quota_headroom(required_headroom):
+            self._history_1m_quota_paused = True
+            self._history_1m_status = "paused_quota"
+            logger.warning(
+                "Skipping Pro+ 1m Dealer GEX backfill for %s: quota headroom below %d (remaining=%s)",
+                session_date,
+                required_headroom,
+                self._rest.last_quota_remaining,
+            )
+            return
+
+        self._history_1m_quota_paused = False
+        self._history_1m_status = "active"
+
+        provider_map: dict[str, set[str]] = {}
+        if self._expirations_provider is not None:
+            try:
+                raw_map = self._expirations_provider(session_date)
+                if isinstance(raw_map, dict):
+                    for k, v in raw_map.items():
+                        if isinstance(v, (set, list, tuple)):
+                            parsed = {str(e).strip() for e in v if e}
+                            if parsed:
+                                provider_map[str(k).upper()] = parsed
+            except Exception as exc:
+                logger.debug(
+                    "expirations_provider failed for %s: %s", session_date, exc
+                )
+
+        writer = JsonlAppender(
+            self._config.data_dir, "rest_dealer_gex_history_1m", flush_every=100
+        )
+        fetched_at = _utc_now_iso()
+        try:
+            for ticker in self._config.pro_plus_eod_history_1m_tickers:
+                tk = ticker.upper()
+
+                # 3-tier 0DTE expiration check (never calls get_expiry_breakdown)
+                known_exps: set[str] | None = provider_map.get(tk)
+                if known_exps is None:
+                    known_exps = self._local_heatmap_expirations(session_date, tk)
+                if known_exps is not None and session_date not in known_exps:
+                    logger.debug(
+                        "Skipping 1m Dealer GEX backfill for %s on %s (not 0DTE)",
+                        tk,
+                        session_date,
+                    )
+                    continue
+
+                if not self._rest.has_quota_headroom(required_headroom):
+                    self._history_1m_quota_paused = True
+                    self._history_1m_status = "paused_quota"
+                    logger.warning(
+                        "Pausing Pro+ 1m Dealer GEX backfill before %s (%s): quota headroom below %d",
+                        tk,
+                        session_date,
+                        required_headroom,
+                    )
+                    return
+
+                try:
+                    rows = await self._rest.get_dealer_gex_history_1m(
+                        tk, session_date, min_quota_reserve=reserve
+                    )
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    if status_code in (402, 403):
+                        self._history_1m_tier_latched = True
+                        self._history_1m_status = "tier_unavailable"
+                        logger.warning(
+                            "Pro+ 1m Dealer GEX backfill received HTTP %d for %s; disabling for session",
+                            status_code,
+                            tk,
+                        )
+                        return
+                    if status_code == 404:
+                        logger.debug(
+                            "No 1m Dealer GEX history for %s on %s (HTTP 404)",
+                            tk,
+                            session_date,
+                        )
+                        continue
+                    logger.warning(
+                        "1m Dealer GEX backfill failed for %s (%s): HTTP %d",
+                        tk,
+                        session_date,
+                        status_code,
+                    )
+                    continue
+                except Exception as exc:
+                    logger.warning(
+                        "1m Dealer GEX backfill error for %s (%s): %s",
+                        tk,
+                        session_date,
+                        exc,
+                    )
+                    continue
+
+                if rows is None:
+                    self._history_1m_quota_paused = True
+                    self._history_1m_status = "paused_quota"
+                    logger.warning(
+                        "Pro+ 1m Dealer GEX backfill aborted mid-pagination for %s (%s) due to quota reserve",
+                        tk,
+                        session_date,
+                    )
+                    return
+
+                if not rows:
+                    continue
+
+                for item in rows:
+                    if not isinstance(item, dict):
+                        continue
+                    row = dict(item)
+                    row["ticker"] = tk
+                    row["session_date"] = session_date
+                    row["_fetched_at"] = fetched_at
+                    writer.append(row, session_date=session_date)
+
+                logger.info(
+                    "Backfilled %d 1m Dealer GEX rows for %s (%s)",
+                    len(rows),
+                    tk,
+                    session_date,
+                )
+        finally:
+            writer.close()
 
     def _convert_raw_to_parquet(self, session_date: str) -> list[tuple[str, Path]]:
         raw_dir = self._config.raw_dir(session_date)
@@ -328,7 +575,17 @@ class EodArchiver:
             ("expiration", "expiry"),
             ("strike_milli", "strike"),
             ("option_right", "option_type", "contract_type", "put_call", "right"),
-            ("ts_ns", "ts", "timestamp", "t", "executed_at", "_polled_at", "_received_at", "_fetched_at"),
+            (
+                "ts_ns",
+                "ts",
+                "timestamp",
+                "minute_at",
+                "t",
+                "executed_at",
+                "_polled_at",
+                "_received_at",
+                "_fetched_at",
+            ),
         )
         sort_cols: list[str] = []
         col_set = set(col_names)

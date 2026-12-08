@@ -760,3 +760,414 @@ async def test_pro_plus_poller_run_initial_probe_ordering_and_403_loop_exit(
     assert status["last_success_utc"]["dealer_gex_live"] is not None
     assert status["last_success_utc"]["dealer_heatmap_live_gex"] is not None
     assert status["last_success_utc"]["dealer_heatmap_live_vex"] is None
+
+
+def _make_eod_pro_plus_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mode: str = "auto",
+    eod_tickers: str = "SPX,TSLA",
+    min_quota_reserve: int = 15000,
+    eod_enabled: bool = True,
+) -> CollectorConfig:
+    for k in (
+        "DATA_DIR",
+        "ARCHIVE_DIR",
+        "PARQUET_LAYOUT",
+        "INDEX_TICKERS",
+        "STOCK_TICKERS",
+        "PRO_PLUS_MODE",
+        "PRO_PLUS_TICKERS",
+        "PRO_PLUS_MIN_QUOTA_RESERVE",
+        "PRO_PLUS_EOD_HISTORY_1M_ENABLED",
+        "PRO_PLUS_EOD_HISTORY_1M_TICKERS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    data_dir = tmp_path / "data_lake"
+    env_file = tmp_path / f"eod_{mode}.env"
+    env_file.write_text(
+        f"YHS_REST_API_KEY=sk_live_r\n"
+        f"DATA_DIR={data_dir}\n"
+        f"PARQUET_LAYOUT=hive\n"
+        f"INDEX_TICKERS=SPX\n"
+        f"STOCK_TICKERS=TSLA\n"
+        f"PRO_PLUS_MODE={mode}\n"
+        f"PRO_PLUS_TICKERS={eod_tickers}\n"
+        f"PRO_PLUS_MIN_QUOTA_RESERVE={min_quota_reserve}\n"
+        f"PRO_PLUS_EOD_HISTORY_1M_ENABLED={'true' if eod_enabled else 'false'}\n"
+        f"PRO_PLUS_EOD_HISTORY_1M_TICKERS={eod_tickers}\n",
+        encoding="utf-8",
+    )
+    return load_config(env_file)
+
+
+def _seed_history_1m_available(
+    rest: YhsRestClient, *, remaining: int = 90000
+) -> None:
+    rest.seed_from_discover(
+        {
+            "quota": {"monthly_limit": 100000, "monthly_remaining": remaining},
+            "capabilities_detail": [
+                {"command": "derived.dealer_gex_history_1m", "available": True},
+            ],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_eod_archiver_backfills_history_1m_respecting_0dte_and_historical_dates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import duckdb
+    from collector.eod_archiver import EodArchiver
+
+    # Case 1: expirations_provider says SPX has 0DTE on 2026-12-08, TSLA does not
+    cfg1 = _make_eod_pro_plus_config(tmp_path / "case1", monkeypatch, mode="auto")
+    rest1 = YhsRestClient(cfg1)
+    _seed_history_1m_available(rest1, remaining=90000)
+
+    rest1.get_expiry_breakdown = AsyncMock(  # type: ignore[method-assign]
+        side_effect=AssertionError("get_expiry_breakdown must never be called by EodArchiver")
+    )
+    rest1.get_dealer_gex_history_1m = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            {"minute_at": "2026-12-08T14:31:00Z", "net_gex_usd": 1100.0},
+            {"minute_at": "2026-12-08T14:30:00Z", "net_gex_usd": 1000.0},
+        ]
+    )
+
+    archiver1 = EodArchiver(
+        cfg1,
+        rest1,
+        expirations_provider=lambda d: (
+            {"SPX": {"2026-12-08"}, "TSLA": {"2026-12-09"}}
+            if d == "2026-12-08"
+            else {}
+        ),
+    )
+    assert archiver1.get_pro_plus_status() == "active"
+    await archiver1._backfill_dealer_gex_history_1m("2026-12-08")
+
+    assert rest1.get_expiry_breakdown.await_count == 0
+    assert rest1.get_dealer_gex_history_1m.await_count == 1
+    assert rest1.get_dealer_gex_history_1m.call_args.args == ("SPX", "2026-12-08")
+    assert rest1.get_dealer_gex_history_1m.call_args.kwargs == {
+        "min_quota_reserve": 15000
+    }
+
+    # Case 2: Standalone historical run (expirations_provider=None, NO local heatmap)
+    cfg2 = _make_eod_pro_plus_config(tmp_path / "case2", monkeypatch, mode="auto")
+    rest2 = YhsRestClient(cfg2)
+    _seed_history_1m_available(rest2, remaining=90000)
+    rest2.get_expiry_breakdown = AsyncMock(  # type: ignore[method-assign]
+        side_effect=AssertionError("get_expiry_breakdown must never be called by EodArchiver")
+    )
+    rest2.get_stock_bars = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    rest2.get_volatility_stats = AsyncMock(return_value={})  # type: ignore[method-assign]
+    rest2.get_volatility_term_structure = AsyncMock(return_value={})  # type: ignore[method-assign]
+
+    hist_calls: list[tuple[str, str]] = []
+
+    async def _mock_hist(
+        ticker: str, session_date: str, *, min_quota_reserve: int | None = None
+    ) -> list[dict]:
+        hist_calls.append((ticker, session_date))
+        if ticker == "TSLA":
+            req = httpx.Request(
+                "GET",
+                "https://api.yehangshe.com/v1/derived/dealer-gex/TSLA/history-1m",
+            )
+            raise httpx.HTTPStatusError(
+                "not found", request=req, response=httpx.Response(404, request=req)
+            )
+        # Intentionally out-of-order minute_at to verify ascending sort in Parquet
+        return [
+            {"minute_at": "2026-11-12T14:32:00Z", "net_gex_usd": 300.0},
+            {"minute_at": "2026-11-12T14:30:00Z", "net_gex_usd": 100.0},
+            {"minute_at": "2026-11-12T14:31:00Z", "net_gex_usd": 200.0},
+        ]
+
+    rest2.get_dealer_gex_history_1m = AsyncMock(side_effect=_mock_hist)  # type: ignore[method-assign]
+
+    archiver2 = EodArchiver(cfg2, rest2)
+    await archiver2.archive_session("2026-11-12", skip_backfill=False)
+
+    assert rest2.get_expiry_breakdown.await_count == 0
+    assert hist_calls == [("SPX", "2026-11-12"), ("TSLA", "2026-11-12")]
+    raw_hist = cfg2.data_dir / "raw" / "2026-11-12" / "rest_dealer_gex_history_1m.jsonl"
+    assert raw_hist.exists()
+    pq_hist = (
+        cfg2.data_dir
+        / "archive"
+        / "rest_dealer_gex_history_1m"
+        / "session_date=2026-11-12"
+        / "part-0.parquet"
+    )
+    assert pq_hist.exists()
+
+    con = duckdb.connect(database=":memory:")
+    try:
+        rows = con.execute(
+            f"SELECT ticker, CAST(minute_at AS VARCHAR), net_gex_usd FROM read_parquet('{pq_hist.as_posix()}')"
+        ).fetchall()
+    finally:
+        con.close()
+    assert [r[0] for r in rows] == ["SPX", "SPX", "SPX"]
+    assert [r[2] for r in rows] == [100.0, 200.0, 300.0]
+
+    # Case 3: Standalone run WITH local raw/2026-12-08/rest_dealer_heatmap_live_gex.jsonl
+    cfg3 = _make_eod_pro_plus_config(tmp_path / "case3", monkeypatch, mode="auto")
+    rest3 = YhsRestClient(cfg3)
+    _seed_history_1m_available(rest3, remaining=90000)
+    rest3.get_expiry_breakdown = AsyncMock(  # type: ignore[method-assign]
+        side_effect=AssertionError("get_expiry_breakdown must never be called by EodArchiver")
+    )
+
+    raw_dir3 = cfg3.raw_dir("2026-12-08")
+    hm_path = raw_dir3 / "rest_dealer_heatmap_live_gex.jsonl"
+    hm_path.write_text(
+        "\n".join(
+            [
+                "{malformed json line",
+                json.dumps(
+                    {
+                        "ticker": "SPX",
+                        "metric": "gex",
+                        "data": {"expirations": ["2026-12-08", "2026-12-09"]},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ticker": "TSLA",
+                        "metric": "gex",
+                        "data": {"expirations": ["2026-12-09", "2026-12-11"]},
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    local_calls: list[str] = []
+
+    async def _mock_hist_local(
+        ticker: str, session_date: str, *, min_quota_reserve: int | None = None
+    ) -> list[dict]:
+        local_calls.append(ticker)
+        return [{"minute_at": "2026-12-08T14:30:00Z", "net_gex_usd": 500.0}]
+
+    rest3.get_dealer_gex_history_1m = AsyncMock(side_effect=_mock_hist_local)  # type: ignore[method-assign]
+
+    archiver3 = EodArchiver(cfg3, rest3)
+    await archiver3._backfill_dealer_gex_history_1m("2026-12-08")
+
+    assert rest3.get_expiry_breakdown.await_count == 0
+    assert local_calls == ["SPX"]
+
+
+@pytest.mark.asyncio
+async def test_eod_archiver_history_1m_quota_buffer_and_403_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collector.eod_archiver import EodArchiver
+
+    # Sub-case 1: quota below min_reserve + 100 (15050 < 15100) skips backfill & archives bars cleanly
+    cfg1 = _make_eod_pro_plus_config(
+        tmp_path / "qbuf", monkeypatch, mode="auto", min_quota_reserve=15000
+    )
+    rest1 = YhsRestClient(cfg1)
+    _seed_history_1m_available(rest1, remaining=15050)
+    rest1.get_stock_bars = AsyncMock(  # type: ignore[method-assign]
+        return_value=[{"t": "2026-12-08T14:30:00Z", "c": 6000.0}]
+    )
+    rest1.get_volatility_stats = AsyncMock(return_value={"iv": 0.2})  # type: ignore[method-assign]
+    rest1.get_volatility_term_structure = AsyncMock(return_value={"curve": []})  # type: ignore[method-assign]
+    rest1.get_dealer_gex_history_1m = AsyncMock(  # type: ignore[method-assign]
+        return_value=[{"minute_at": "2026-12-08T14:30:00Z", "net_gex_usd": 1.0}]
+    )
+
+    archiver1 = EodArchiver(cfg1, rest1)
+    archived1 = await archiver1.archive_session("2026-12-08", skip_backfill=False)
+
+    assert rest1.get_dealer_gex_history_1m.await_count == 0
+    assert archiver1.get_pro_plus_status() == "paused_quota"
+    assert any("rest_bars_1m" in p.as_posix() for p in archived1)
+    assert not (
+        cfg1.data_dir / "raw" / "2026-12-08" / "rest_dealer_gex_history_1m.jsonl"
+    ).exists()
+
+    # Sub-case 2: mid-pagination quota abort returns None => 0 lines written, paused_quota
+    cfg2 = _make_eod_pro_plus_config(
+        tmp_path / "midabort", monkeypatch, mode="auto", min_quota_reserve=15000
+    )
+    rest2 = YhsRestClient(cfg2)
+    _seed_history_1m_available(rest2, remaining=90000)
+    rest2.get_dealer_gex_history_1m = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+    archiver2 = EodArchiver(cfg2, rest2)
+    await archiver2._backfill_dealer_gex_history_1m("2026-12-08")
+
+    assert rest2.get_dealer_gex_history_1m.await_count == 1
+    assert archiver2.get_pro_plus_status() == "paused_quota"
+    hist_file2 = (
+        cfg2.data_dir / "raw" / "2026-12-08" / "rest_dealer_gex_history_1m.jsonl"
+    )
+    assert not hist_file2.exists() or hist_file2.read_text(encoding="utf-8") == ""
+
+    # Sub-case 3: HTTP 403 latches tier_unavailable without breaking archive_session()
+    cfg3 = _make_eod_pro_plus_config(
+        tmp_path / "http403", monkeypatch, mode="true", min_quota_reserve=15000
+    )
+    rest3 = YhsRestClient(cfg3)
+    _seed_history_1m_available(rest3, remaining=90000)
+    rest3.get_stock_bars = AsyncMock(  # type: ignore[method-assign]
+        return_value=[{"t": "2026-12-08T14:30:00Z", "c": 6000.0}]
+    )
+    rest3.get_volatility_stats = AsyncMock(return_value={"iv": 0.2})  # type: ignore[method-assign]
+    rest3.get_volatility_term_structure = AsyncMock(return_value={"curve": []})  # type: ignore[method-assign]
+    req = httpx.Request(
+        "GET", "https://api.yehangshe.com/v1/derived/dealer-gex/SPX/history-1m"
+    )
+    rest3.get_dealer_gex_history_1m = AsyncMock(  # type: ignore[method-assign]
+        side_effect=httpx.HTTPStatusError(
+            "forbidden", request=req, response=httpx.Response(403, request=req)
+        )
+    )
+
+    archiver3 = EodArchiver(cfg3, rest3)
+    archived3 = await archiver3.archive_session("2026-12-08", skip_backfill=False)
+
+    assert archiver3.get_pro_plus_status() == "tier_unavailable"
+    assert rest3.get_dealer_gex_history_1m.await_count == 1
+    assert any("rest_bars_1m" in p.as_posix() for p in archived3)
+
+    # Subsequent backfill call makes 0 requests once latched tier_unavailable
+    await archiver3._backfill_dealer_gex_history_1m("2026-12-08")
+    assert rest3.get_dealer_gex_history_1m.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_eod_archiver_converts_nested_heatmap_live_matrices_to_parquet_v2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import duckdb
+    from collector.eod_archiver import EodArchiver
+
+    cfg = _make_eod_pro_plus_config(tmp_path, monkeypatch, mode="auto")
+    rest = YhsRestClient(cfg)
+    raw_dir = cfg.raw_dir("2026-12-08")
+
+    spx_payload = {
+        "spot_usd": 6050.25,
+        "expirations": ["2026-12-08", "2026-12-09", "2026-12-11"],
+        "strikes_usd": [
+            [6000.0, 6050.0, 6100.0],
+            [6000.0, 6050.0],
+            [5950.0, 6050.0, 6150.0],
+        ],
+        "net_usd": [
+            [-1200000.5, 4500000.0, 900000.25],
+            [-500000.0, 2100000.0],
+            [-300000.0, 1200000.0, 400000.0],
+        ],
+    }
+    tsla_payload = {
+        "spot_usd": 385.5,
+        "expirations": ["2026-12-09", "2026-12-11"],
+        "strikes_usd": [
+            [380.0, 385.0, 390.0],
+            [375.0, 385.0],
+        ],
+        "net_usd": [
+            [-250000.0, 800000.0, 150000.0],
+            [-100000.0, 450000.0],
+        ],
+    }
+
+    for metric in ("gex", "vex"):
+        path = raw_dir / f"rest_dealer_heatmap_live_{metric}.jsonl"
+        records = [
+            {
+                "_polled_at": "2026-12-08T14:35:00.000+00:00",
+                "ticker": "TSLA",
+                "metric": metric,
+                "data": tsla_payload,
+            },
+            {
+                "_polled_at": "2026-12-08T14:35:00.000+00:00",
+                "ticker": "SPX",
+                "metric": metric,
+                "data": spx_payload,
+            },
+        ]
+        path.write_text(
+            "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+        )
+
+    gex_live_path = raw_dir / "rest_dealer_gex_live.jsonl"
+    gex_live_path.write_text(
+        json.dumps(
+            {
+                "_polled_at": "2026-12-08T14:35:00.000+00:00",
+                "ticker": "SPX",
+                "metric": "gex",
+                "data": {"spot_usd": 6050.25, "net_gex_usd": 4200000.0},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    archiver = EodArchiver(cfg, rest)
+    await archiver.archive_session("2026-12-08", skip_backfill=True)
+
+    for stream in (
+        "rest_dealer_heatmap_live_gex",
+        "rest_dealer_heatmap_live_vex",
+        "rest_dealer_gex_live",
+    ):
+        pq_path = (
+            cfg.data_dir
+            / "archive"
+            / stream
+            / "session_date=2026-12-08"
+            / "part-0.parquet"
+        )
+        assert pq_path.exists(), f"Missing archived parquet for {stream}"
+
+    con = duckdb.connect(database=":memory:")
+    try:
+        for metric in ("gex", "vex"):
+            pq_path = (
+                cfg.data_dir
+                / "archive"
+                / f"rest_dealer_heatmap_live_{metric}"
+                / "session_date=2026-12-08"
+                / "part-0.parquet"
+            )
+            rows = con.execute(
+                f"SELECT ticker, metric, data.expirations, data.strikes_usd, data.net_usd "
+                f"FROM read_parquet('{pq_path.as_posix()}') ORDER BY ticker ASC"
+            ).fetchall()
+            assert len(rows) == 2
+            spx_row, tsla_row = rows
+            assert spx_row[0] == "SPX"
+            assert spx_row[1] == metric
+            assert [str(d) for d in spx_row[2]] == spx_payload["expirations"]
+            assert spx_row[3] == spx_payload["strikes_usd"]
+            assert spx_row[4] == spx_payload["net_usd"]
+
+            assert tsla_row[0] == "TSLA"
+            assert tsla_row[1] == metric
+            assert [str(d) for d in tsla_row[2]] == tsla_payload["expirations"]
+            assert tsla_row[3] == tsla_payload["strikes_usd"]
+            assert tsla_row[4] == tsla_payload["net_usd"]
+    finally:
+        con.close()
+
