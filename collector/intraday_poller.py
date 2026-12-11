@@ -44,6 +44,9 @@ class IntradayPoller:
         self._greeks_writer = JsonlAppender(
             config.data_dir, "rest_chain_greeks", flush_every=1
         )
+        self._spx_greeks_sidecar_writer = JsonlAppender(
+            config.data_dir, "rest_spx_chain_greeks", flush_every=1
+        )
         self._snapshot_writer = JsonlAppender(
             config.data_dir, "rest_chain_snapshot", flush_every=1
         )
@@ -58,6 +61,7 @@ class IntradayPoller:
             self._gex_writer,
             self._heatmap_writer,
             self._greeks_writer,
+            self._spx_greeks_sidecar_writer,
             self._snapshot_writer,
             self._darkpool_writer,
         ):
@@ -97,6 +101,18 @@ class IntradayPoller:
                 name="poll-equity",
             ),
         ]
+        if self._config.spx_chain_greeks_sidecar_enabled:
+            tasks.append(
+                asyncio.create_task(
+                    self._run_rth_loop(
+                        stop_event,
+                        self._config.spx_chain_greeks_interval_sec,
+                        self.poll_spx_chain_greeks_sidecar_once,
+                        "SPX chain greeks sidecar",
+                    ),
+                    name="poll-spx-chain-greeks-sidecar",
+                )
+            )
         try:
             await asyncio.gather(*tasks)
         finally:
@@ -177,6 +193,69 @@ class IntradayPoller:
             self._config.spx_chain_source,
             self._rest.last_quota_remaining,
             self._rest.last_ratelimit_remaining,
+        )
+
+    async def poll_spx_chain_greeks_sidecar_once(self) -> None:
+        """Isolated sidecar poll of SPX chain-greeks (0DTE + nearest expiries) for offline comparison.
+
+        Writes strictly to ``rest_spx_chain_greeks.jsonl`` and never publishes to Relay so
+        existing War Room live runtime and historical replay feeds remain untouched.
+        """
+        if (
+            not self._config.spx_chain_greeks_sidecar_enabled
+            or "SPX" not in self._config.index_tickers
+        ):
+            return
+
+        session_date = today_et_str()
+        polled_at = _utc_now_iso()
+        expirations = await self._resolve_nearest_expirations(
+            "SPX",
+            session_date,
+            [],
+            count=self._config.spx_chain_greeks_expiries,
+        )
+        if not expirations:
+            expirations = [session_date]
+
+        order = self._config.spx_chain_greeks_order
+        limit = self._config.spx_chain_greeks_page_limit
+        for exp in expirations:
+            try:
+                chain = await self._rest.get_chain_greeks(
+                    "SPX", exp, model="bs", order=order, limit=limit
+                )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    logger.debug(
+                        "No SPX sidecar chain-greeks for exp=%s (404)", exp
+                    )
+                    continue
+                logger.warning(
+                    "SPX sidecar chain-greeks failed for exp=%s: %s", exp, exc
+                )
+                continue
+            except Exception as exc:
+                logger.warning(
+                    "SPX sidecar chain-greeks error for exp=%s: %s", exp, exc
+                )
+                continue
+
+            record = {
+                "_polled_at": polled_at,
+                "ticker": "SPX",
+                "expiration": exp,
+                "model": "bs",
+                "order": order,
+                "data": chain,
+            }
+            self._spx_greeks_sidecar_writer.append(record, session_date=session_date)
+
+        logger.info(
+            "SPX chain-greeks sidecar poll complete (expirations=%s, order=%s, quota_remaining=%s)",
+            expirations,
+            order,
+            self._rest.last_quota_remaining,
         )
 
     async def poll_spx_once(self) -> None:

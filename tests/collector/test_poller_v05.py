@@ -233,3 +233,71 @@ async def test_poller_darkpool_handles_404_gracefully(tmp_path: Path) -> None:
 
     rest.get_darkpool_levels.assert_awaited_once_with("TSLA")
     assert not any(p[0][0] == "darkpool_levels" for p in published)
+
+
+@pytest.mark.asyncio
+async def test_spx_chain_greeks_sidecar_isolated_storage_and_no_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        (
+            f"YHS_REST_API_KEY=sk_live_r\n"
+            f"DATA_DIR={tmp_path.as_posix()}\n"
+            f"SPX_CHAIN_GREEKS_SIDECAR_ENABLED=true\n"
+            f"SPX_CHAIN_GREEKS_INTERVAL_SEC=60\n"
+            f"SPX_CHAIN_GREEKS_ORDER=all\n"
+            f"SPX_CHAIN_GREEKS_EXPIRIES=2\n"
+            f"SPX_CHAIN_GREEKS_PAGE_LIMIT=1000\n"
+        ),
+        encoding="utf-8",
+    )
+    for k in (
+        "SPX_CHAIN_GREEKS_SIDECAR_ENABLED",
+        "SPX_CHAIN_GREEKS_INTERVAL_SEC",
+        "SPX_CHAIN_GREEKS_ORDER",
+        "SPX_CHAIN_GREEKS_EXPIRIES",
+        "SPX_CHAIN_GREEKS_PAGE_LIMIT",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    cfg = load_config(env_file)
+    assert cfg.spx_chain_greeks_sidecar_enabled is True
+    assert cfg.spx_chain_greeks_interval_sec == 60
+    assert cfg.spx_chain_greeks_order == "all"
+    assert cfg.spx_chain_greeks_expiries == 2
+    assert cfg.spx_chain_greeks_page_limit == 1000
+
+    rest = AsyncMock()
+    rest.get_expiry_breakdown.return_value = {
+        "expiries": [
+            {"expiry": "2099-12-09"},
+            {"expiry": "2099-12-10"},
+            {"expiry": "2099-12-11"},
+        ]
+    }
+    rest.get_chain_greeks.return_value = {
+        "ticker": "SPX",
+        "order": "all",
+        "contracts": [{"strike_usd": 7240, "vanna": 0.0186, "speed": 0.0}],
+    }
+
+    published: list = []
+    relay = MagicMock()
+    relay.publish = lambda *a, **kw: published.append((a, kw))
+
+    poller = IntradayPoller(cfg, rest, relay=relay)
+    try:
+        await poller.poll_spx_chain_greeks_sidecar_once()
+    finally:
+        poller.close()
+
+    assert rest.get_chain_greeks.await_count == 2
+    calls = rest.get_chain_greeks.await_args_list
+    assert calls[0].args == ("SPX", "2099-12-09")
+    assert calls[0].kwargs == {"model": "bs", "order": "all", "limit": 1000}
+    assert calls[1].args == ("SPX", "2099-12-10")
+    assert calls[1].kwargs == {"model": "bs", "order": "all", "limit": 1000}
+    assert published == []
+    assert list((tmp_path / "raw").rglob("rest_spx_chain_greeks.jsonl"))
+    assert not list((tmp_path / "raw").rglob("rest_chain_greeks.jsonl"))
+    assert not list((tmp_path / "raw").rglob("rest_chain_snapshot.jsonl"))

@@ -92,6 +92,11 @@ class CollectorConfig:
     spx_chain_poll_interval_sec: int = 60
     spx_chain_source: str = "chain_snapshot"
     spx_chain_page_limit: int = 200
+    spx_chain_greeks_sidecar_enabled: bool = False
+    spx_chain_greeks_interval_sec: int = 60
+    spx_chain_greeks_order: str = "all"
+    spx_chain_greeks_expiries: int = 2
+    spx_chain_greeks_page_limit: int = 1000
     duckdb_memory_limit: str = "1500MB"
     duckdb_threads: int = 1
     duckdb_max_temp_size: str = "8GB"
@@ -222,6 +227,10 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
     if spx_chain_source not in ("chain_snapshot", "chain_greeks"):
         spx_chain_source = "chain_snapshot"
 
+    spx_chain_greeks_order = os.getenv("SPX_CHAIN_GREEKS_ORDER", "all").strip().lower()
+    if spx_chain_greeks_order not in ("1", "2", "3", "all"):
+        spx_chain_greeks_order = "all"
+
     pro_plus_mode = os.getenv("PRO_PLUS_MODE", "auto").strip().lower()
     if pro_plus_mode not in ("auto", "true", "false"):
         pro_plus_mode = "auto"
@@ -240,6 +249,19 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         spx_chain_source=spx_chain_source,
         spx_chain_page_limit=_parse_int(
             os.getenv("SPX_CHAIN_PAGE_LIMIT"), 200, 1
+        ),
+        spx_chain_greeks_sidecar_enabled=_parse_bool(
+            os.getenv("SPX_CHAIN_GREEKS_SIDECAR_ENABLED"), False
+        ),
+        spx_chain_greeks_interval_sec=_parse_int(
+            os.getenv("SPX_CHAIN_GREEKS_INTERVAL_SEC"), 60, 10
+        ),
+        spx_chain_greeks_order=spx_chain_greeks_order,
+        spx_chain_greeks_expiries=min(
+            _parse_int(os.getenv("SPX_CHAIN_GREEKS_EXPIRIES"), 2, 1), 5
+        ),
+        spx_chain_greeks_page_limit=min(
+            _parse_int(os.getenv("SPX_CHAIN_GREEKS_PAGE_LIMIT"), 1000, 1), 1000
         ),
         equity_poll_interval_sec=_parse_int(
             os.getenv("EQUITY_POLL_INTERVAL_SEC"), 900, 60
