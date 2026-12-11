@@ -143,9 +143,21 @@
 
     <div class="toolbar-group layer-strip-wrap">
       <div id="layer-toolbar" class="layer-toolbar"></div>
+      <div class="ict-config-wrap">
+        <button type="button" id="btn-ict-config" class="layer-chip ict-gear-btn" title="展开 ICT v19 子模块独立开关 (用于逐项单测)">⚙ ICT子项</button>
+        <div id="ict-sublayer-popover" class="ict-popover hidden" role="dialog" aria-label="ICT v19 子模块开关">
+          <div class="ict-popover-head">
+            <span>ICT v19 子模块开关</span>
+            <div class="ict-popover-actions">
+              <button type="button" id="btn-ict-all-on" class="ict-mini-btn">全开</button>
+              <button type="button" id="btn-ict-all-off" class="ict-mini-btn">全关</button>
+            </div>
+          </div>
+          <div id="ict-sublayer-list" class="ict-popover-list"></div>
+        </div>
+      </div>
       <div class="roadmap-preview-chips">
         <button type="button" class="layer-chip disabled" disabled title="Step 2 (M2) 路线图功能: 四门100分制因果点火/反转打分">⚡脉冲(M2)</button>
-        <button type="button" class="layer-chip disabled" disabled title="Step 3 (M3) 路线图功能: ICT-Pro-v10 Macro/CISD/FVG/SMT">ICT(M3)</button>
       </div>
     </div>
   </section>

@@ -26,6 +26,7 @@ from core.engine.feeds import DEFAULT_CORE_TICKERS, ParquetReplayFeed, RelayLive
 from core.engine.quality import SessionQualityChecker
 from core.engine.runtime import CoreEngine
 from core.engine.schemas import SignalEvent, to_dict
+from core.ict import IctSuiteEngine, resolve_smt_peers
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,19 @@ class PlaybackRequest(BaseModel):
     seek_et: str | None = None
 
 
+def _parse_bool_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return bool(raw)
+    text = str(raw or "").strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError(f"Invalid boolean flag: {raw!r}")
+
+
 @dataclass(eq=False)
 class _WsClient:
     websocket: WebSocket
@@ -124,6 +138,7 @@ class _WsClient:
     tf_min: int
     flow_win_min: int | None
     delta_win_min: int | None
+    include_ict: bool = False
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -158,6 +173,7 @@ class WarRoomController:
         self.tickers = tuple(dict.fromkeys(t.strip().upper() for t in tickers if t.strip())) or DEFAULT_CORE_TICKERS
 
         self.engine = CoreEngine()
+        self.ict_engine = IctSuiteEngine()
         self.mode: str = initial_mode
         self.session_date: str | None = initial_date.strip() if initial_date else None
         self.speed_ref: dict[str, float] = {"speed": max(0.1, float(initial_speed))}
@@ -399,6 +415,7 @@ class WarRoomController:
         tf_min: int = 1,
         flow_win_min: int | None = 10,
         delta_win_min: int | None = None,
+        include_ict: bool = False,
     ) -> dict[str, Any]:
         state = self.engine.get_state(
             ticker=ticker,
@@ -406,6 +423,22 @@ class WarRoomController:
             flow_win_min=flow_win_min,
             delta_win_min=delta_win_min,
         )
+        if include_ict:
+            norm_ticker = _normalize_ticker(ticker)
+            peer_syms = resolve_smt_peers(norm_ticker)
+            with self.engine._lock:
+                bars_1m = self.engine.bars.get_bars(norm_ticker, 1)
+                peer_bars: dict[str, list[Any]] = {}
+                for p_sym in peer_syms:
+                    p_list = self.engine.bars.get_bars(p_sym, 1)
+                    if p_list:
+                        peer_bars[p_sym] = p_list
+            state["overlays"]["ict_suite"] = self.ict_engine.compute(
+                bars_1m,
+                tf_min=tf_min,
+                ticker=norm_ticker,
+                peer_bars_1m=peer_bars or None,
+            )
         state["playback"] = self.playback_status()
         state["quality"] = (
             self._quality_cache.get(self.session_date)
@@ -592,6 +625,7 @@ class WarRoomController:
             tf_min=client.tf_min,
             flow_win_min=client.flow_win_min,
             delta_win_min=client.delta_win_min,
+            include_ict=client.include_ict,
         )
         return await self.send_json_to_client(client, {"type": "state", "payload": state})
 
@@ -608,10 +642,10 @@ class WarRoomController:
         clients = list(self._clients)
         if not clients:
             return
-        cached_states: dict[tuple[str, int, int | None, int | None], dict[str, Any]] = {}
+        cached_states: dict[tuple[str, int, int | None, int | None, bool], dict[str, Any]] = {}
         tasks = []
         for client in clients:
-            key = (client.ticker, client.tf_min, client.flow_win_min, client.delta_win_min)
+            key = (client.ticker, client.tf_min, client.flow_win_min, client.delta_win_min, client.include_ict)
             state = cached_states.get(key)
             if state is None:
                 state = self.build_state(*key)
@@ -745,6 +779,7 @@ def create_app(
         tf_min: int = Query(1, ge=1, le=60),
         flow_win: str = Query("10"),
         delta_win: str = Query("session"),
+        include_ict: bool = Query(False),
     ) -> dict[str, Any]:
         try:
             flow_win_min = _parse_flow_win(flow_win)
@@ -760,6 +795,7 @@ def create_app(
             tf_min=tf_min,
             flow_win_min=flow_win_min,
             delta_win_min=delta_win_min,
+            include_ict=include_ict,
         )
 
     @app.post("/api/playback")
@@ -773,6 +809,7 @@ def create_app(
         tf_min: int = 1,
         flow_win: str = "10",
         delta_win: str = "session",
+        include_ict: bool = False,
     ) -> None:
         try:
             valid_tf = _parse_tf_min(tf_min)
@@ -791,6 +828,7 @@ def create_app(
             tf_min=valid_tf,
             flow_win_min=valid_flow,
             delta_win_min=valid_delta,
+            include_ict=bool(include_ict),
         )
         controller.add_client(client)
         try:
@@ -832,6 +870,11 @@ def create_app(
                             next_delta = _parse_delta_win(raw["delta_win_min"])
                         else:
                             next_delta = client.delta_win_min
+
+                        if "include_ict" in raw and raw["include_ict"] is not None:
+                            next_ict = _parse_bool_flag(raw["include_ict"])
+                        else:
+                            next_ict = client.include_ict
                     except ValueError as exc:
                         await controller.send_json_to_client(
                             client, {"type": "error", "detail": str(exc)}
@@ -842,6 +885,7 @@ def create_app(
                     client.tf_min = next_tf
                     client.flow_win_min = next_flow
                     client.delta_win_min = next_delta
+                    client.include_ict = next_ict
                     await controller.send_state_to_client(client)
                 elif msg_type == "ping":
                     await controller.send_json_to_client(client, {"type": "pong"})

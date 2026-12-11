@@ -2,6 +2,12 @@ import { LayerRegistry } from "./layer_registry.js";
 import { GexProfilePrimitive } from "./primitives/gex_profile.js";
 import { DarkPoolLevelsPrimitive } from "./primitives/darkpool_levels.js";
 import {
+  IctSuitePrimitive,
+  ICT_SUBLAYER_DEFS,
+  loadIctSubFlags,
+  saveIctSubFlags,
+} from "./primitives/ict_suite.js";
+import {
   BandsVwapManager,
   formatCompactUsd,
   sanitizeCandles,
@@ -185,6 +191,7 @@ class WarRoomApp {
     this.flowWin = "10";
     this.deltaWin = "session";
     this.rightBarMode = this._loadRightBarMode();
+    this.ictSubFlags = loadIctSubFlags();
 
     this.latestState = null;
     this.sessions = [];
@@ -264,6 +271,11 @@ class WarRoomApp {
       deltaWinSelect: document.getElementById("delta-win-select"),
       rightBarMode: document.getElementById("right-bar-mode"),
       layerToolbar: document.getElementById("layer-toolbar"),
+      btnIctConfig: document.getElementById("btn-ict-config"),
+      ictPopover: document.getElementById("ict-sublayer-popover"),
+      ictSublayerList: document.getElementById("ict-sublayer-list"),
+      btnIctAllOn: document.getElementById("btn-ict-all-on"),
+      btnIctAllOff: document.getElementById("btn-ict-all-off"),
       toastError: document.getElementById("toast-error"),
       hudSymbol: document.getElementById("hud-symbol"),
       hudOhlc: document.getElementById("hud-ohlc"),
@@ -359,6 +371,7 @@ class WarRoomApp {
     this.bandsVwap = new BandsVwapManager(this.mainChart, this.candleSeries);
     this.gexPrimitive = new GexProfilePrimitive();
     this.dpPrimitive = new DarkPoolLevelsPrimitive();
+    this.ictPrimitive = new IctSuitePrimitive();
 
     // Bottom synchronized NET ASK-BUY BIAS chart
     this.biasChart = L.createChart(this.el.biasChartContainer, {
@@ -472,10 +485,45 @@ class WarRoomApp {
     this.layers.register("net_bias_area", { label: "底部 NET 面积", group: "bias", defaultOn: true, onToggle: syncAll, title: "NET ASK-BUY BIAS 累计净主动买偏" });
     this.layers.register("net_bar_1m", { label: "底部 1m 净柱", group: "bias", defaultOn: false, onToggle: syncAll, title: "叠加 1 分钟净多空方向柱" });
     this.layers.register("candle_countdown", { label: "K线倒计时", group: "chart", defaultOn: true, onToggle: syncAll, title: "基于服务端因果时钟的无偏收线倒计时" });
+    this.layers.register("ict_suite", {
+      label: "ICT v19",
+      group: "ict",
+      defaultOn: false,
+      onToggle: () => {
+        this._applyLayerVisibility();
+        this._resubscribeStream();
+      },
+      title: "独立 ICT-AIO v19.1 模块 (FVG/CISD/AMT箱体/流动性/Sweep/SMT/Macro/PO3)，关闭时后端零计算",
+    });
 
     this.layers.renderToolbar(this.el.layerToolbar);
+    this._renderIctSublayerMenu();
     this._syncRightBarModeUi();
     this._applyLayerVisibility();
+  }
+
+  _renderIctSublayerMenu() {
+    const listEl = this.el.ictSublayerList;
+    if (!listEl) return;
+    listEl.textContent = "";
+    for (const def of ICT_SUBLAYER_DEFS) {
+      const row = document.createElement("label");
+      row.className = "ict-sub-row";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = Boolean(this.ictSubFlags[def.id]);
+      cb.dataset.subId = def.id;
+      cb.addEventListener("change", () => {
+        this.ictSubFlags[def.id] = cb.checked;
+        saveIctSubFlags(this.ictSubFlags);
+        this.ictPrimitive.setState({ subFlags: { ...this.ictSubFlags } });
+      });
+      const span = document.createElement("span");
+      span.textContent = def.label;
+      row.appendChild(cb);
+      row.appendChild(span);
+      listEl.appendChild(row);
+    }
   }
 
   _syncRightBarModeUi() {
@@ -505,6 +553,13 @@ class WarRoomApp {
     } else if (!needDp && this.dpPrimitive.isAttached()) {
       this.candleSeries.detachPrimitive(this.dpPrimitive);
     }
+
+    const needIct = this.layers.isEnabled("ict_suite");
+    if (needIct && !this.ictPrimitive.isAttached()) {
+      this.candleSeries.attachPrimitive(this.ictPrimitive);
+    } else if (!needIct && this.ictPrimitive.isAttached()) {
+      this.candleSeries.detachPrimitive(this.ictPrimitive);
+    }
   }
 
   _applyLayerVisibility() {
@@ -521,6 +576,15 @@ class WarRoomApp {
     this.dpPrimitive.setState({
       visible: this.layers.isEnabled("darkpool_levels"),
     });
+
+    this.ictPrimitive.setState({
+      visible: this.layers.isEnabled("ict_suite"),
+      subFlags: { ...this.ictSubFlags },
+      rightBarsEnabled: this.layers.isEnabled("right_bars"),
+    });
+    if (this.el.btnIctConfig) {
+      this.el.btnIctConfig.classList.toggle("on", this.layers.isEnabled("ict_suite"));
+    }
 
     if (this.bandsVwap) {
       this.bandsVwap.setFlags({
@@ -554,6 +618,37 @@ class WarRoomApp {
   }
 
   _bindEvents() {
+    // ICT sub-layer popover controls
+    if (this.el.btnIctConfig && this.el.ictPopover) {
+      this.el.btnIctConfig.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.el.ictPopover.classList.toggle("hidden");
+      });
+      document.addEventListener("click", (ev) => {
+        if (
+          !this.el.ictPopover.classList.contains("hidden") &&
+          !this.el.ictPopover.contains(ev.target) &&
+          ev.target !== this.el.btnIctConfig
+        ) {
+          this.el.ictPopover.classList.add("hidden");
+        }
+      });
+    }
+    const setAllIctSub = (val) => {
+      for (const def of ICT_SUBLAYER_DEFS) {
+        this.ictSubFlags[def.id] = val;
+      }
+      saveIctSubFlags(this.ictSubFlags);
+      this._renderIctSublayerMenu();
+      this.ictPrimitive.setState({ subFlags: { ...this.ictSubFlags } });
+    };
+    if (this.el.btnIctAllOn) {
+      this.el.btnIctAllOn.addEventListener("click", () => setAllIctSub(true));
+    }
+    if (this.el.btnIctAllOff) {
+      this.el.btnIctAllOff.addEventListener("click", () => setAllIctSub(false));
+    }
+
     // Ticker core pills
     this.el.tickerPills.addEventListener("click", (ev) => {
       const btn = ev.target.closest("button[data-ticker]");
@@ -762,6 +857,7 @@ class WarRoomApp {
       tf_min: String(this.tfMin),
       flow_win: this.flowWin,
       delta_win: this.deltaWin,
+      include_ict: this.layers.isEnabled("ict_suite") ? "true" : "false",
     });
     try {
       const resp = await fetch(`/api/state?${params.toString()}`);
@@ -835,6 +931,7 @@ class WarRoomApp {
       tf_min: String(this.tfMin),
       flow_win: this.flowWin,
       delta_win: this.deltaWin,
+      include_ict: this.layers.isEnabled("ict_suite") ? "true" : "false",
     });
     const url = `${proto}//${window.location.host}/ws/stream?${params.toString()}`;
     this._setWsStatus("connecting", "● 连接中");
@@ -887,6 +984,7 @@ class WarRoomApp {
           tf_min: this.tfMin,
           flow_win: this.flowWin,
           delta_win: this.deltaWin,
+          include_ict: this.layers.isEnabled("ict_suite"),
         })
       );
     } else {
@@ -948,6 +1046,13 @@ class WarRoomApp {
       ticker: state.ticker,
       sourceTicker: state.overlays?.darkpool_levels?.source_ticker || state.ticker,
       levels: state.overlays?.darkpool_levels?.levels || [],
+    });
+
+    this.ictPrimitive.setState({
+      visible: this.layers.isEnabled("ict_suite"),
+      data: state.overlays?.ict_suite || null,
+      subFlags: { ...this.ictSubFlags },
+      rightBarsEnabled: this.layers.isEnabled("right_bars"),
     });
 
     // 5. Bottom synchronized NET ASK-BUY BIAS pane

@@ -1067,6 +1067,81 @@ body {
   font-size: 11px;
 }
 
+/* ICT v19 Sub-layer Popover */
+.ict-config-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.ict-gear-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.ict-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  width: 218px;
+  background: #0f172a;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  padding: 8px;
+}
+.ict-popover.hidden {
+  display: none;
+}
+.ict-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.ict-popover-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+.ict-mini-btn {
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-size: 10px;
+  cursor: pointer;
+}
+.ict-mini-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.ict-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ict-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.ict-sub-row:hover {
+  color: var(--text-primary);
+}
+.ict-sub-row input[type="checkbox"] {
+  accent-color: var(--cyan);
+  cursor: pointer;
+}
+
 @media (max-width: 1140px) {
   body {
     overflow: auto;

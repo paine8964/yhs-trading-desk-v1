@@ -656,5 +656,60 @@ def test_war_room_seek_resets_event_log_and_non_spx_ui_guards(tmp_path: Path) ->
         assert "rgba(88, 130, 195, 0.055)" in bands_js
 
 
+def test_opt_in_include_ict_http_and_ws_toggle(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    _write_synthetic_session(archive, "2026-12-08")
+    app = create_app(
+        archive_root=archive,
+        initial_mode="replay",
+        initial_date="2026-12-08",
+        auto_start=False,
+    )
+    with TestClient(app) as client:
+        r_pb = client.post(
+            "/api/playback",
+            json={
+                "mode": "replay",
+                "session_date": "2026-12-08",
+                "seek_et": "09:35",
+                "paused": True,
+            },
+        )
+        assert r_pb.status_code == 200
+
+        # Default (include_ict omitted / false) must NOT include ict_suite
+        st_default = client.get("/api/state?ticker=SPX&tf_min=1").json()
+        assert "ict_suite" not in st_default["overlays"]
+
+        # Opt-in include_ict=true across multiple timeframes
+        for tf in (1, 5, 15):
+            st_on = client.get(f"/api/state?ticker=SPX&tf_min={tf}&include_ict=true").json()
+            assert "ict_suite" in st_on["overlays"]
+            assert st_on["overlays"]["ict_suite"]["meta"]["tf_min"] == tf
+            assert st_on["overlays"]["ict_suite"]["meta"]["ticker"] == "SPX"
+            # Existing M1 overlays remain intact
+            assert "gex_walls" in st_on["overlays"]
+            assert "vwap" in st_on["overlays"]
+
+        # WS dynamic toggle via subscribe
+        with client.websocket_connect("/ws/stream?ticker=SPX&tf_min=1") as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "state"
+            assert "ict_suite" not in hello["payload"]["overlays"]
+
+            ws.send_json({"type": "subscribe", "tf_min": 5, "include_ict": True})
+            msg_on = ws.receive_json()
+            assert msg_on["type"] == "state"
+            assert msg_on["payload"]["tf_min"] == 5
+            assert "ict_suite" in msg_on["payload"]["overlays"]
+            assert msg_on["payload"]["overlays"]["ict_suite"]["meta"]["tf_min"] == 5
+
+            ws.send_json({"type": "subscribe", "include_ict": False})
+            msg_off = ws.receive_json()
+            assert msg_off["type"] == "state"
+            assert "ict_suite" not in msg_off["payload"]["overlays"]
+
+
+
 
 
