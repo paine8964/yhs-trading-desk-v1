@@ -220,13 +220,24 @@ class YhsRestClient:
                 continue
 
             # Non-recoverable 4xx (e.g. 400, 401, 403, 404)
-            logger.error(
-                "REST %s %s failed with HTTP %d: %s",
-                method,
-                path,
-                status,
-                response.text[:300],
-            )
+            body_preview = response.text[:300]
+            if status == 400 and (
+                "restart pagination" in body_preview.lower()
+                or "cursor no longer matches" in body_preview.lower()
+            ):
+                logger.info(
+                    "REST %s %s snapshot cursor rotated (HTTP 400); caller may restart pagination",
+                    method,
+                    path,
+                )
+            else:
+                logger.error(
+                    "REST %s %s failed with HTTP %d: %s",
+                    method,
+                    path,
+                    status,
+                    body_preview,
+                )
             response.raise_for_status()
 
         raise RuntimeError(f"Exhausted retries for {method} {path}")
@@ -432,6 +443,13 @@ class YhsRestClient:
         assert res.data is not None
         return res.data["data"]
 
+    @staticmethod
+    def _is_stale_cursor_error(exc: httpx.HTTPStatusError) -> bool:
+        if exc.response.status_code != 400:
+            return False
+        body = (exc.response.text or "").lower()
+        return "restart pagination" in body or "cursor no longer matches" in body
+
     async def get_chain_greeks(
         self,
         ticker: str,
@@ -440,43 +458,73 @@ class YhsRestClient:
         model: str = "bs",
         order: int | str = 2,
         limit: int = 400,
+        max_restarts: int = 2,
     ) -> dict[str, Any]:
-        """Fetch all pages of /v1/options/chain-greeks/{ticker} for one expiration."""
-        all_contracts: list[dict[str, Any]] = []
-        meta_snapshot: dict[str, Any] = {}
-        cursor: str | None = None
+        """Fetch all pages of /v1/options/chain-greeks/{ticker} for one expiration.
 
-        while True:
-            params: dict[str, Any] = {
-                "expiration": expiration,
-                "model": model,
-                "order": order,
-                "limit": limit,
-            }
-            if cursor:
-                params["cursor"] = cursor
+        Automatically restarts from page 1 if Nightwatch rotates the live snapshot
+        mid-pagination (HTTP 400 ``cursor no longer matches the current snapshot``).
+        """
+        for restart in range(max_restarts + 1):
+            all_contracts: list[dict[str, Any]] = []
+            meta_snapshot: dict[str, Any] = {}
+            cursor: str | None = None
+            restarted = False
 
-            res = await self.request_json(
-                "GET",
-                f"/v1/options/chain-greeks/{ticker}",
-                params=params,
-            )
-            assert res.data is not None
-            data = res.data.get("data", {})
-            if not meta_snapshot:
-                meta_snapshot = {
-                    k: v for k, v in data.items() if k != "contracts"
+            while True:
+                params: dict[str, Any] = {
+                    "expiration": expiration,
+                    "model": model,
+                    "order": order,
+                    "limit": limit,
                 }
-            contracts = data.get("contracts") or []
-            all_contracts.extend(contracts)
+                if cursor:
+                    params["cursor"] = cursor
 
-            cursor = self._extract_next_cursor(res.data, data)
-            if not cursor:
+                try:
+                    res = await self.request_json(
+                        "GET",
+                        f"/v1/options/chain-greeks/{ticker}",
+                        params=params,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if (
+                        cursor
+                        and self._is_stale_cursor_error(exc)
+                        and restart < max_restarts
+                    ):
+                        logger.info(
+                            "chain-greeks %s exp=%s cursor rotated mid-pagination; restarting from page 1 (%d/%d)",
+                            ticker,
+                            expiration,
+                            restart + 1,
+                            max_restarts,
+                        )
+                        restarted = True
+                        break
+                    raise
+
+                assert res.data is not None
+                data = res.data.get("data", {})
+                if not meta_snapshot:
+                    meta_snapshot = {
+                        k: v for k, v in data.items() if k != "contracts"
+                    }
+                contracts = data.get("contracts") or []
+                all_contracts.extend(contracts)
+
+                cursor = self._extract_next_cursor(res.data, data)
+                if not cursor:
+                    meta_snapshot["contracts"] = all_contracts
+                    meta_snapshot["returned_contracts"] = len(all_contracts)
+                    return meta_snapshot
+
+            if not restarted:
                 break
 
-        meta_snapshot["contracts"] = all_contracts
-        meta_snapshot["returned_contracts"] = len(all_contracts)
-        return meta_snapshot
+        raise RuntimeError(
+            f"Exhausted pagination restarts for chain-greeks {ticker} {expiration}"
+        )
 
     async def get_chain_snapshot(
         self,

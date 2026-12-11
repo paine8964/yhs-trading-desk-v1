@@ -212,7 +212,7 @@ class IntradayPoller:
         expirations = await self._resolve_nearest_expirations(
             "SPX",
             session_date,
-            [],
+            [session_date],
             count=self._config.spx_chain_greeks_expiries,
         )
         if not expirations:

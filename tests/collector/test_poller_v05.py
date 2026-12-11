@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
-from collector.config import load_config
+from collector.config import load_config, today_et_str
 from collector.intraday_poller import IntradayPoller
 from collector.yhs_rest import RestResult, YhsRestClient
 
@@ -293,11 +293,83 @@ async def test_spx_chain_greeks_sidecar_isolated_storage_and_no_relay(
 
     assert rest.get_chain_greeks.await_count == 2
     calls = rest.get_chain_greeks.await_args_list
-    assert calls[0].args == ("SPX", "2099-12-09")
+    assert calls[0].args == ("SPX", today_et_str())
     assert calls[0].kwargs == {"model": "bs", "order": "all", "limit": 1000}
-    assert calls[1].args == ("SPX", "2099-12-10")
+    assert calls[1].args == ("SPX", "2099-12-09")
     assert calls[1].kwargs == {"model": "bs", "order": "all", "limit": 1000}
     assert published == []
     assert list((tmp_path / "raw").rglob("rest_spx_chain_greeks.jsonl"))
     assert not list((tmp_path / "raw").rglob("rest_chain_greeks.jsonl"))
     assert not list((tmp_path / "raw").rglob("rest_chain_snapshot.jsonl"))
+
+
+@pytest.mark.asyncio
+async def test_get_chain_greeks_restarts_pagination_on_stale_cursor(tmp_path: Path):
+    """HTTP 400 stale-snapshot cursor must cleanly restart pagination from page 1."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"YHS_REST_API_KEY=sk_live_r\nDATA_DIR={tmp_path.as_posix()}\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(env_file)
+    client = YhsRestClient(cfg)
+
+    req = httpx.Request("GET", "https://api.yehangshe.com/v1/options/chain-greeks/SPX")
+    stale_resp = httpx.Response(
+        400,
+        request=req,
+        json={
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "cursor no longer matches the current snapshot; restart pagination",
+            }
+        },
+    )
+    stale_exc = httpx.HTTPStatusError("400 Bad Request", request=req, response=stale_resp)
+
+    seen_params: list[dict] = []
+    call_idx = 0
+
+    async def fake_request_json(method, path, *, params=None, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        seen_params.append(dict(params or {}))
+        if call_idx == 1:
+            return RestResult(
+                data={
+                    "data": {"ticker": "SPX", "contracts": [{"strike_usd": 7000}]},
+                    "_meta": {"next_cursor": "cur_snap1_p2"},
+                },
+                not_modified=False,
+                status_code=200,
+            )
+        if call_idx == 2:
+            raise stale_exc
+        if call_idx == 3:
+            return RestResult(
+                data={
+                    "data": {"ticker": "SPX", "contracts": [{"strike_usd": 7005}]},
+                    "_meta": {"next_cursor": "cur_snap2_p2"},
+                },
+                not_modified=False,
+                status_code=200,
+            )
+        return RestResult(
+            data={
+                "data": {"ticker": "SPX", "contracts": [{"strike_usd": 7010}]},
+                "_meta": {"next_cursor": None},
+            },
+            not_modified=False,
+            status_code=200,
+        )
+
+    client.request_json = fake_request_json  # type: ignore[method-assign]
+    result = await client.get_chain_greeks("SPX", "2026-12-11", model="bs", order="all", limit=1000)
+
+    assert len(seen_params) == 4
+    assert "cursor" not in seen_params[0]
+    assert seen_params[1]["cursor"] == "cur_snap1_p2"
+    assert "cursor" not in seen_params[2]
+    assert seen_params[3]["cursor"] == "cur_snap2_p2"
+    assert [c["strike_usd"] for c in result["contracts"]] == [7005, 7010]
+    assert result["returned_contracts"] == 2
