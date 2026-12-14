@@ -223,7 +223,12 @@ class IntradayPoller:
         for exp in expirations:
             try:
                 chain = await self._rest.get_chain_greeks(
-                    "SPX", exp, model="bs", order=order, limit=limit
+                    "SPX",
+                    exp,
+                    model="bs",
+                    order=order,
+                    limit=limit,
+                    max_restarts=0,
                 )
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == 404:

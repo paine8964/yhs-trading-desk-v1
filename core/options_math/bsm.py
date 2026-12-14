@@ -125,9 +125,14 @@ def bsm_greeks(
     gamma = nd1 / (s_val * vol_sqrt_tau)
     vega = s_val * nd1 * sqrt_tau
     vanna = -nd1 * d2 / vol
-    charm_per_year = -nd1 * (2.0 * rate * tau - d2 * vol_sqrt_tau) / (2.0 * tau * vol_sqrt_tau)
+    d1_dtau = (2.0 * rate * tau - d2 * vol_sqrt_tau) / (2.0 * tau * vol_sqrt_tau)
+    charm_per_year = -nd1 * d1_dtau
+    vomma = vega * d1 * d2 / vol
+    veta_per_year = vega * (d1 * d1_dtau - 0.5 / tau)
     speed = -(gamma / s_val) * (d1 / vol_sqrt_tau + 1.0)
     zomma = gamma * (d1 * d2 - 1.0) / vol
+    color_per_year = gamma * (0.5 / tau + d1 * d1_dtau)
+    ultima = -(vega / (vol * vol)) * (d1 * d2 * (1.0 - d1 * d2) + d1 * d1 + d2 * d2)
 
     return {
         "price": price,
@@ -137,8 +142,12 @@ def bsm_greeks(
         "theta": theta,
         "vanna": vanna,
         "charm_per_year": charm_per_year,
+        "vomma": vomma,
+        "veta_per_year": veta_per_year,
         "speed": speed,
         "zomma": zomma,
+        "color_per_year": color_per_year,
+        "ultima": ultima,
     }
 
 

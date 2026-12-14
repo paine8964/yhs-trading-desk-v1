@@ -30,7 +30,16 @@ def test_bsm_matches_real_2026_12_04_spx_0dte_call_and_higher_order_greeks() -> 
     assert g["price"] == pytest.approx(22.15, abs=0.35)
     assert 0.49 <= g["delta"] <= 0.53
     assert g["gamma"] > 0 and g["vega"] > 0
-    for key in ("vanna", "charm_per_year", "speed", "zomma"):
+    for key in (
+        "vanna",
+        "charm_per_year",
+        "vomma",
+        "veta_per_year",
+        "speed",
+        "zomma",
+        "color_per_year",
+        "ultima",
+    ):
         assert math.isfinite(g[key])
     solved = solve_forward_iv(7330.04, 7330.0, tau, 22.15, "C")
     assert solved is not None and solved == pytest.approx(0.2960, abs=0.005)
@@ -66,10 +75,14 @@ def test_bsm_higher_order_partials_match_central_finite_differences(
     fd_vega = (g_vp["price"] - g_vm["price"]) / (2.0 * dsig)
     fd_vanna = (g_vp["delta"] - g_vm["delta"]) / (2.0 * dsig)
     fd_zomma = (g_vp["gamma"] - g_vm["gamma"]) / (2.0 * dsig)
+    fd_vomma = (g_vp["vega"] - g_vm["vega"]) / (2.0 * dsig)
+    fd_ultima = (g_vp["vomma"] - g_vm["vomma"]) / (2.0 * dsig)
 
     assert g["vega"] == pytest.approx(fd_vega, rel=1e-5, abs=1e-5)
     assert g["vanna"] == pytest.approx(fd_vanna, rel=1e-4, abs=1e-6)
     assert g["zomma"] == pytest.approx(fd_zomma, rel=1e-4, abs=1e-7)
+    assert g["vomma"] == pytest.approx(fd_vomma, rel=1e-4, abs=1e-4)
+    assert g["ultima"] == pytest.approx(fd_ultima, rel=1e-3, abs=1e-2)
 
     # Central finite differences w.r.t. calendar time t (d/dt = -d/dtau)
     dtau = tau * 1e-4
@@ -77,9 +90,13 @@ def test_bsm_higher_order_partials_match_central_finite_differences(
     g_tm = bsm_greeks(spot, strike, tau - dtau, sigma, right, r=r)
     fd_theta = -(g_tp["price"] - g_tm["price"]) / (2.0 * dtau)
     fd_charm = -(g_tp["delta"] - g_tm["delta"]) / (2.0 * dtau)
+    fd_veta = -(g_tp["vega"] - g_tm["vega"]) / (2.0 * dtau)
+    fd_color = -(g_tp["gamma"] - g_tm["gamma"]) / (2.0 * dtau)
 
     assert g["theta"] == pytest.approx(fd_theta, rel=1e-4, abs=1e-3)
     assert g["charm_per_year"] == pytest.approx(fd_charm, rel=1e-4, abs=1e-3)
+    assert g["veta_per_year"] == pytest.approx(fd_veta, rel=1e-4, abs=1e-2)
+    assert g["color_per_year"] == pytest.approx(fd_color, rel=1e-4, abs=1e-5)
 
 
 def test_tau_floor_and_solve_forward_iv_edge_cases() -> None:

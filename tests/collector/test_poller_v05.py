@@ -21,7 +21,7 @@ def test_config_v05_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     ):
         monkeypatch.delenv(k, raising=False)
     cfg = load_config(env_file)
-    assert cfg.spx_chain_poll_interval_sec == 60
+    assert cfg.spx_chain_poll_interval_sec == 180
     assert cfg.spx_chain_source == "chain_snapshot"
     assert cfg.spx_chain_page_limit == 200
     assert cfg.relay_queue_size == 4000
@@ -294,9 +294,19 @@ async def test_spx_chain_greeks_sidecar_isolated_storage_and_no_relay(
     assert rest.get_chain_greeks.await_count == 2
     calls = rest.get_chain_greeks.await_args_list
     assert calls[0].args == ("SPX", today_et_str())
-    assert calls[0].kwargs == {"model": "bs", "order": "all", "limit": 1000}
+    assert calls[0].kwargs == {
+        "model": "bs",
+        "order": "all",
+        "limit": 1000,
+        "max_restarts": 0,
+    }
     assert calls[1].args == ("SPX", "2099-12-09")
-    assert calls[1].kwargs == {"model": "bs", "order": "all", "limit": 1000}
+    assert calls[1].kwargs == {
+        "model": "bs",
+        "order": "all",
+        "limit": 1000,
+        "max_restarts": 0,
+    }
     assert published == []
     assert list((tmp_path / "raw").rglob("rest_spx_chain_greeks.jsonl"))
     assert not list((tmp_path / "raw").rglob("rest_chain_greeks.jsonl"))
@@ -373,3 +383,22 @@ async def test_get_chain_greeks_restarts_pagination_on_stale_cursor(tmp_path: Pa
     assert seen_params[3]["cursor"] == "cur_snap2_p2"
     assert [c["strike_usd"] for c in result["contracts"]] == [7005, 7010]
     assert result["returned_contracts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_get_chain_greeks_respects_max_pages(tmp_path: Path) -> None:
+    """get_chain_greeks must stop at max_pages to cap 5-unit/page quota burn."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("YHS_REST_API_KEY=sk_live_r\n", encoding="utf-8")
+    client = YhsRestClient(load_config(env_file))
+    client.request_json = AsyncMock(
+        side_effect=[
+            RestResult(data={"data": {"contracts": [{"strike_usd": 7000}]}, "_meta": {"next_cursor": "c2"}}),
+            RestResult(data={"data": {"contracts": [{"strike_usd": 7005}]}, "_meta": {"next_cursor": "c3"}}),
+            RestResult(data={"data": {"contracts": [{"strike_usd": 7010}]}, "_meta": {"next_cursor": None}}),
+        ]
+    )
+    res = await client.get_chain_greeks("SPX", "2026-12-14", max_pages=2)
+    assert client.request_json.await_count == 2
+    assert [c["strike_usd"] for c in res["contracts"]] == [7000, 7005]
+    assert res["returned_contracts"] == 2

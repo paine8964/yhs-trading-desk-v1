@@ -89,13 +89,13 @@ class CollectorConfig:
     relay_queue_size: int = 4000
     relay_bootstrap_enabled: bool = True
     relay_token: str = ""
-    spx_chain_poll_interval_sec: int = 60
+    spx_chain_poll_interval_sec: int = 180
     spx_chain_source: str = "chain_snapshot"
     spx_chain_page_limit: int = 200
     spx_chain_greeks_sidecar_enabled: bool = False
-    spx_chain_greeks_interval_sec: int = 60
+    spx_chain_greeks_interval_sec: int = 300
     spx_chain_greeks_order: str = "all"
-    spx_chain_greeks_expiries: int = 2
+    spx_chain_greeks_expiries: int = 1
     spx_chain_greeks_page_limit: int = 1000
     duckdb_memory_limit: str = "1500MB"
     duckdb_threads: int = 1
@@ -110,9 +110,9 @@ class CollectorConfig:
     default_flow_ws_url: str = "wss://stream.yehangshe.com/v1/flow/stream"
     pro_plus_mode: str = "auto"
     pro_plus_tickers: tuple[str, ...] = DEFAULT_PRO_PLUS_TICKERS
-    pro_plus_gex_live_interval_sec: int = 60
-    pro_plus_heatmap_gex_interval_sec: int = 300
-    pro_plus_heatmap_vex_interval_sec: int = 600
+    pro_plus_gex_live_interval_sec: int = 180
+    pro_plus_heatmap_gex_interval_sec: int = 900
+    pro_plus_heatmap_vex_interval_sec: int = 1800
     pro_plus_min_quota_reserve: int = 15000
     pro_plus_eod_history_1m_enabled: bool = True
     pro_plus_eod_history_1m_tickers: tuple[str, ...] = DEFAULT_PRO_PLUS_TICKERS
@@ -244,7 +244,7 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         flow_filter_tickers=flow_filter_tickers,
         spx_poll_interval_sec=_parse_int(os.getenv("SPX_POLL_INTERVAL_SEC"), 300, 60),
         spx_chain_poll_interval_sec=_parse_int(
-            os.getenv("SPX_CHAIN_POLL_INTERVAL_SEC"), 60, 10
+            os.getenv("SPX_CHAIN_POLL_INTERVAL_SEC"), 180, 10
         ),
         spx_chain_source=spx_chain_source,
         spx_chain_page_limit=_parse_int(
@@ -254,17 +254,17 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
             os.getenv("SPX_CHAIN_GREEKS_SIDECAR_ENABLED"), False
         ),
         spx_chain_greeks_interval_sec=_parse_int(
-            os.getenv("SPX_CHAIN_GREEKS_INTERVAL_SEC"), 60, 10
+            os.getenv("SPX_CHAIN_GREEKS_INTERVAL_SEC"), 300, 10
         ),
         spx_chain_greeks_order=spx_chain_greeks_order,
         spx_chain_greeks_expiries=min(
-            _parse_int(os.getenv("SPX_CHAIN_GREEKS_EXPIRIES"), 2, 1), 5
+            _parse_int(os.getenv("SPX_CHAIN_GREEKS_EXPIRIES"), 1, 1), 5
         ),
         spx_chain_greeks_page_limit=min(
             _parse_int(os.getenv("SPX_CHAIN_GREEKS_PAGE_LIMIT"), 1000, 1), 1000
         ),
         equity_poll_interval_sec=_parse_int(
-            os.getenv("EQUITY_POLL_INTERVAL_SEC"), 900, 60
+            os.getenv("EQUITY_POLL_INTERVAL_SEC"), 1800, 60
         ),
         data_dir=data_dir,
         archive_dir=archive_dir,
@@ -295,13 +295,13 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
             os.getenv("PRO_PLUS_TICKERS"), DEFAULT_PRO_PLUS_TICKERS
         ),
         pro_plus_gex_live_interval_sec=_parse_int(
-            os.getenv("PRO_PLUS_GEX_LIVE_INTERVAL_SEC"), 60, 10
+            os.getenv("PRO_PLUS_GEX_LIVE_INTERVAL_SEC"), 180, 10
         ),
         pro_plus_heatmap_gex_interval_sec=_parse_int(
-            os.getenv("PRO_PLUS_HEATMAP_GEX_INTERVAL_SEC"), 300, 60
+            os.getenv("PRO_PLUS_HEATMAP_GEX_INTERVAL_SEC"), 900, 60
         ),
         pro_plus_heatmap_vex_interval_sec=_parse_int(
-            os.getenv("PRO_PLUS_HEATMAP_VEX_INTERVAL_SEC"), 600, 60
+            os.getenv("PRO_PLUS_HEATMAP_VEX_INTERVAL_SEC"), 1800, 60
         ),
         pro_plus_min_quota_reserve=_parse_int(
             os.getenv("PRO_PLUS_MIN_QUOTA_RESERVE"), 15000, 0

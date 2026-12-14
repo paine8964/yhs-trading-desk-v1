@@ -26,9 +26,9 @@ def test_config_pro_plus_defaults_and_overrides(
     cfg = load_config(env_default)
     assert cfg.pro_plus_mode == "auto"
     assert cfg.pro_plus_tickers == ("SPX", "TSLA")
-    assert cfg.pro_plus_gex_live_interval_sec == 60
-    assert cfg.pro_plus_heatmap_gex_interval_sec == 300
-    assert cfg.pro_plus_heatmap_vex_interval_sec == 600
+    assert cfg.pro_plus_gex_live_interval_sec == 180
+    assert cfg.pro_plus_heatmap_gex_interval_sec == 900
+    assert cfg.pro_plus_heatmap_vex_interval_sec == 1800
     assert cfg.pro_plus_min_quota_reserve == 15000
     assert cfg.pro_plus_eod_history_1m_enabled is True
     assert cfg.pro_plus_eod_history_1m_tickers == ("SPX", "TSLA")

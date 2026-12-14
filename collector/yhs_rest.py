@@ -347,7 +347,7 @@ class YhsRestClient:
         )
 
     async def get_dealer_gex_live(self, ticker: str) -> RestResult:
-        """Fetch Pro+ live dealer GEX (1 unit, 0 on 304)."""
+        """Fetch Pro+ live dealer GEX (5 units, 0 on 304)."""
         return await self.request_json(
             "GET",
             f"/v1/derived/dealer-gex/{ticker}/live",
@@ -357,7 +357,7 @@ class YhsRestClient:
     async def get_dealer_heatmap_live(
         self, ticker: str, *, metric: str = "gex"
     ) -> RestResult:
-        """Fetch Pro+ live dealer heatmap for metric 'gex' or 'vex' (10 units, 0 on 304)."""
+        """Fetch Pro+ live dealer heatmap for metric 'gex' or 'vex' (15 units, 0 on 304)."""
         if metric not in ("gex", "vex"):
             raise ValueError(f"Unsupported heatmap metric: {metric!r}")
         return await self.request_json(
@@ -458,20 +458,23 @@ class YhsRestClient:
         model: str = "bs",
         order: int | str = 2,
         limit: int = 400,
-        max_restarts: int = 2,
+        max_pages: int | None = None,
+        max_restarts: int = 1,
     ) -> dict[str, Any]:
-        """Fetch all pages of /v1/options/chain-greeks/{ticker} for one expiration.
+        """Fetch up to max_pages (or all pages if None) of /v1/options/chain-greeks/{ticker}.
 
-        Automatically restarts from page 1 if Nightwatch rotates the live snapshot
-        mid-pagination (HTTP 400 ``cursor no longer matches the current snapshot``).
+        Each successful page costs 5 units. Automatically restarts from page 1 if Nightwatch
+        rotates the live snapshot mid-pagination (HTTP 400 ``cursor no longer matches``) up to
+        ``max_restarts`` times.
         """
         for restart in range(max_restarts + 1):
             all_contracts: list[dict[str, Any]] = []
             meta_snapshot: dict[str, Any] = {}
             cursor: str | None = None
             restarted = False
+            pages_fetched = 0
 
-            while True:
+            while max_pages is None or pages_fetched < max_pages:
                 params: dict[str, Any] = {
                     "expiration": expiration,
                     "model": model,
@@ -512,9 +515,10 @@ class YhsRestClient:
                     }
                 contracts = data.get("contracts") or []
                 all_contracts.extend(contracts)
+                pages_fetched += 1
 
                 cursor = self._extract_next_cursor(res.data, data)
-                if not cursor:
+                if not cursor or (max_pages is not None and pages_fetched >= max_pages):
                     meta_snapshot["contracts"] = all_contracts
                     meta_snapshot["returned_contracts"] = len(all_contracts)
                     return meta_snapshot
