@@ -4,6 +4,8 @@
  *  - Mandatory static-IV disclaimer badge: "[CEX 估算值 · 静态IV]"
  */
 
+import { hexRgba } from "../theme_studio.js";
+
 function fmtShortUsd(v) {
   if (!Number.isFinite(v)) return "--";
   const sign = v >= 0 ? "+" : "-";
@@ -79,7 +81,9 @@ class CexOverlayRenderer {
         const barLen = Math.max(2, frac * maxBarW);
         const isBuy = val > 0;
 
-        ctx.fillStyle = isBuy ? "rgba(16, 185, 129, 0.78)" : "rgba(244, 63, 94, 0.78)";
+        const buyCol = hexRgba(p._theme?.cex_buy || "#10b981", 0.78);
+        const sellCol = hexRgba(p._theme?.cex_sell || "#f43f5e", 0.78);
+        ctx.fillStyle = isBuy ? buyCol : sellCol;
         if (isBuy) {
           ctx.fillRect(anchorX, y - 2.2, barLen, 4.4);
           // Arrowhead pointing right (passive buy pressure)
@@ -127,6 +131,12 @@ export class CexOverlayPrimitive {
     this._paneView = new CexOverlayPaneView(this);
     this._state = { visible: false, rightBarsEnabled: true };
     this._slice = null;
+    this._theme = null;
+  }
+
+  setTheme(theme) {
+    this._theme = theme || null;
+    if (this._requestUpdate) this._requestUpdate();
   }
 
   attached({ chart, series, requestUpdate }) {

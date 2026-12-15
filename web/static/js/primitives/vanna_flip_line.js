@@ -6,6 +6,7 @@
  */
 
 import { resolveTimeCoordinate } from "./gamma_surface.js";
+import { hexRgba } from "../theme_studio.js";
 
 class VannaFlipRenderer {
   constructor(primitive) {
@@ -53,11 +54,12 @@ class VannaFlipRenderer {
         ctx.lineWidth = 4.2;
         ctx.stroke();
 
-        // Inner neon-green core
+        const vfColor = p._theme?.vanna_flip || "#4ade80";
+        // Inner core
         ctx.beginPath();
         ctx.moveTo(coords[0].x, coords[0].y);
         for (let i = 1; i < coords.length; i++) ctx.lineTo(coords[i].x, coords[i].y);
-        ctx.strokeStyle = "#4ade80";
+        ctx.strokeStyle = vfColor;
         ctx.lineWidth = 2.2;
         ctx.stroke();
       }
@@ -72,10 +74,11 @@ class VannaFlipRenderer {
       if (Number.isFinite(anchorPx)) {
         const yCur = series.priceToCoordinate(anchorPx);
         if (yCur !== null && Number.isFinite(yCur) && yCur >= 8 && yCur <= h - 8) {
+          const vfColor = p._theme?.vanna_flip || "#4ade80";
           const startX = coords.length > 0 ? coords[coords.length - 1].x : 0;
           ctx.save();
           ctx.setLineDash([5, 4]);
-          ctx.strokeStyle = "rgba(74, 222, 128, 0.75)";
+          ctx.strokeStyle = hexRgba(vfColor, 0.75);
           ctx.lineWidth = 1.4;
           ctx.beginPath();
           ctx.moveTo(Math.max(0, startX), yCur);
@@ -89,12 +92,12 @@ class VannaFlipRenderer {
           const lx = Math.max(10, w - tw - 10);
           const ly = Math.max(6, Math.min(h - 22, yCur - 18));
 
-          ctx.fillStyle = "rgba(6, 28, 18, 0.9)";
-          ctx.strokeStyle = "rgba(74, 222, 128, 0.85)";
+          ctx.fillStyle = "rgba(11, 16, 24, 0.9)";
+          ctx.strokeStyle = hexRgba(vfColor, 0.85);
           ctx.lineWidth = 1;
           ctx.fillRect(lx, ly, tw, 17);
           ctx.strokeRect(lx, ly, tw, 17);
-          ctx.fillStyle = "#86efac";
+          ctx.fillStyle = vfColor;
           ctx.fillText(label, lx + 6, ly + 12);
         }
       }
@@ -155,6 +158,12 @@ export class VannaFlipLinePrimitive {
     this._points = [];
     this._latestPx = null;
     this._alerts = [];
+    this._theme = null;
+  }
+
+  setTheme(theme) {
+    this._theme = theme || null;
+    if (this._requestUpdate) this._requestUpdate();
   }
 
   attached({ chart, series, requestUpdate }) {

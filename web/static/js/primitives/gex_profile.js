@@ -37,6 +37,8 @@ function resolvePillY(targetY, placedYs, minY, maxY, minGap = 18) {
   return fallback;
 }
 
+import { hexRgba } from "../theme_studio.js";
+
 export function formatCompactUsdShort(val, signed = true) {
   if (!Number.isFinite(val)) return "--";
   const sign = val < 0 ? "-" : signed && val > 0 ? "+" : "";
@@ -185,9 +187,10 @@ class GexProfileRenderer {
             ctx.lineTo(w, y);
             ctx.stroke();
 
-            ctx.shadowColor = "rgba(251, 191, 36, 0.9)";
+            const kingCol = this._p._theme?.gex_king || "#fbbf24";
+            ctx.shadowColor = hexRgba(kingCol, 0.9);
             ctx.shadowBlur = 10;
-            ctx.strokeStyle = "#fbbf24";
+            ctx.strokeStyle = kingCol;
             ctx.lineWidth = 2;
             ctx.beginPath();
             ctx.moveTo(0, y);
@@ -196,15 +199,16 @@ class GexProfileRenderer {
             ctx.restore();
 
             const tag = isCwMag ? `CW·MAG ${fmtStrike(king)}` : `KING ${fmtStrike(king)}`;
-            drawLevelPillWithGuide(tag, y, "rgba(32, 22, 4, 0.94)", "#fbbf24", "#fef08a");
+            drawLevelPillWithGuide(tag, y, "rgba(24, 18, 6, 0.94)", kingCol, kingCol);
           }
         }
 
         if (flip !== null) {
           const y = series.priceToCoordinate(flip);
           if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
+            const flipCol = this._p._theme?.gex_flip || "#f59e0b";
             ctx.save();
-            ctx.strokeStyle = "#f59e0b";
+            ctx.strokeStyle = flipCol;
             ctx.lineWidth = 1.8;
             ctx.beginPath();
             ctx.moveTo(0, y);
@@ -216,8 +220,8 @@ class GexProfileRenderer {
               `FLIP ${fmtStrike(flip)}`,
               y,
               "rgba(24, 16, 6, 0.92)",
-              "rgba(245, 158, 11, 0.85)",
-              "#fcd34d"
+              hexRgba(flipCol, 0.85),
+              flipCol
             );
           }
         }
@@ -231,14 +235,15 @@ class GexProfileRenderer {
         if (cw !== null && !kingCoversCw) {
           const y = series.priceToCoordinate(cw);
           if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            drawDiamondDottedLine(ctx, y, w, "rgba(34, 211, 238, 0.85)", [6, 5], 50);
+            const cwCol = this._p._theme?.gex_call_wall || "#22d3ee";
+            drawDiamondDottedLine(ctx, y, w, hexRgba(cwCol, 0.85), [6, 5], 50);
             const tag = repaired ? `CW ${fmtStrike(cw)}*` : `CW ${fmtStrike(cw)}`;
             drawLevelPillWithGuide(
               tag,
               y,
               "rgba(11, 14, 20, 0.9)",
-              "rgba(34, 211, 238, 0.7)",
-              "#67e8f9"
+              hexRgba(cwCol, 0.72),
+              cwCol
             );
           }
         }
@@ -246,14 +251,15 @@ class GexProfileRenderer {
         if (pw !== null) {
           const y = series.priceToCoordinate(pw);
           if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            drawDiamondDottedLine(ctx, y, w, "rgba(192, 132, 252, 0.88)", [5, 5], 46);
+            const pwCol = this._p._theme?.gex_put_wall || "#c084fc";
+            drawDiamondDottedLine(ctx, y, w, hexRgba(pwCol, 0.88), [5, 5], 46);
             const tag = repaired ? `PW ${fmtStrike(pw)}*` : `PW ${fmtStrike(pw)}`;
             drawLevelPillWithGuide(
               tag,
               y,
               "rgba(11, 14, 20, 0.9)",
-              "rgba(192, 132, 252, 0.72)",
-              "#e9d5ff"
+              hexRgba(pwCol, 0.72),
+              pwCol
             );
           }
         }
@@ -374,12 +380,14 @@ class GexProfileRenderer {
     ctx.lineTo(rightAxisX, h - 6);
     ctx.stroke();
 
-    const posFill =
-      rightBarMode === "delta_thrust" ? "rgba(34, 211, 238, 0.44)" : "rgba(16, 185, 129, 0.44)";
-    const posStroke = rightBarMode === "delta_thrust" ? "#22d3ee" : "#10b981";
-    const negFill =
-      rightBarMode === "delta_thrust" ? "rgba(168, 85, 247, 0.46)" : "rgba(244, 63, 94, 0.44)";
-    const negStroke = rightBarMode === "delta_thrust" ? "#a855f7" : "#f43f5e";
+    const tPos = this._p._theme?.right_bar_pos || "#10b981";
+    const tNeg = this._p._theme?.right_bar_neg || "#f43f5e";
+    const tCnet = this._p._theme?.c_net || "#22d3ee";
+    const tPnet = this._p._theme?.p_net || "#a855f7";
+    const posStroke = rightBarMode === "delta_thrust" ? tCnet : tPos;
+    const posFill = hexRgba(posStroke, 0.44);
+    const negStroke = rightBarMode === "delta_thrust" ? tPnet : tNeg;
+    const negFill = hexRgba(negStroke, 0.44);
 
     for (const item of plotted) {
       const frac = Math.min(1, Math.abs(item.val) / maxAbs);
@@ -453,6 +461,12 @@ export class GexProfilePrimitive {
       showRightBars: true,
       showCountdown: true,
     };
+    this._theme = null;
+  }
+
+  setTheme(theme) {
+    this._theme = theme || null;
+    if (this._requestUpdate) this._requestUpdate();
   }
 
   attached({ chart, series, requestUpdate }) {

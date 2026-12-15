@@ -20,6 +20,7 @@ import { GammaSurfacePrimitive } from "./primitives/gamma_surface.js";
 import { VannaFlipLinePrimitive } from "./primitives/vanna_flip_line.js";
 import { CexOverlayPrimitive } from "./primitives/cex_overlay.js";
 import { HedgingHudComponent } from "./components/hedging_hud.js";
+import { ThemeStudioPopover, hexRgba } from "./theme_studio.js";
 
 const RIGHT_BAR_MODE_KEY = "yhs_war_room_right_bar_mode_v1";
 const GREEK_SLOT_KEY = "yhs_war_room_greek_slot_v1";
@@ -229,10 +230,58 @@ class WarRoomApp {
     this._cacheDom();
     this._initCharts();
     this._initComponents();
+    this._initThemeStudio();
     this._initLayerRegistry();
     this._bindEvents();
     this._startCountdownLoop();
     this._bootstrap();
+  }
+
+  _initThemeStudio() {
+    this.themeStudio = new ThemeStudioPopover({
+      buttonEl: this.el.btnThemeStudio,
+      popoverEl: this.el.themeStudioPopover,
+      onThemeChange: (theme) => this._applyTheme(theme),
+    });
+    this._applyTheme(this.themeStudio.getTheme());
+  }
+
+  _applyTheme(theme) {
+    if (!theme) return;
+    this.activeTheme = theme;
+    const L = window.LightweightCharts;
+    const chartPatch = {
+      layout: {
+        background: { type: L.ColorType.Solid, color: theme.chart_bg || "#0b0e14" },
+      },
+      grid: {
+        vertLines: { color: hexRgba(theme.grid_color || "#1d2636", 0.55) },
+        horzLines: { color: hexRgba(theme.grid_color || "#1d2636", 0.55) },
+      },
+    };
+    if (this.mainChart) this.mainChart.applyOptions(chartPatch);
+    if (this.biasChart) this.biasChart.applyOptions(chartPatch);
+
+    if (this.candleSeries) {
+      const up = theme.candle_up || "#10b981";
+      const dn = theme.candle_down || "#f43f5e";
+      this.candleSeries.applyOptions({
+        upColor: up,
+        downColor: dn,
+        borderUpColor: up,
+        borderDownColor: dn,
+        wickUpColor: theme.wick_up || up,
+        wickDownColor: theme.wick_down || dn,
+      });
+    }
+
+    if (this.gammaSurfacePrimitive) this.gammaSurfacePrimitive.setTheme(theme);
+    if (this.vannaFlipPrimitive) this.vannaFlipPrimitive.setTheme(theme);
+    if (this.cexOverlayPrimitive) this.cexOverlayPrimitive.setTheme(theme);
+    if (this.gexPrimitive) this.gexPrimitive.setTheme(theme);
+    if (this.bandsVwap) this.bandsVwap.setTheme(theme);
+    if (this.dpPrimitive) this.dpPrimitive.setTheme(theme);
+    if (this.ictPrimitive) this.ictPrimitive.setTheme(theme);
   }
 
   _loadRightBarMode() {
@@ -309,6 +358,8 @@ class WarRoomApp {
       greekSlotSwitch: document.getElementById("greek-slot-switch"),
       greekSlotNextBtn: document.getElementById("greek-slot-next-btn"),
       hedgingHudPanel: document.getElementById("hedging-hud-panel"),
+      btnThemeStudio: document.getElementById("btn-theme-studio"),
+      themeStudioPopover: document.getElementById("theme-studio-popover"),
       btnIctConfig: document.getElementById("btn-ict-config"),
       ictPopover: document.getElementById("ict-sublayer-popover"),
       ictSublayerList: document.getElementById("ict-sublayer-list"),

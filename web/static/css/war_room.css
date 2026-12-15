@@ -1302,3 +1302,144 @@ body {
     max-height: 340px;
   }
 }
+
+/* ─── Theme & Color Template Studio Popover ───────────────────────────────── */
+.theme-popover {
+  position: fixed;
+  top: 88px;
+  left: 8px;
+  z-index: 80;
+  width: 344px;
+  max-height: 76vh;
+  display: flex;
+  flex-direction: column;
+  background: #0f172a;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.62);
+  padding: 9px 10px;
+  gap: 8px;
+}
+.theme-popover.hidden {
+  display: none;
+}
+.theme-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.theme-pop-status {
+  font-size: 10px;
+  font-weight: 600;
+  color: #34d399;
+}
+.theme-preset-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+.theme-preset-btn {
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 3px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.theme-preset-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.theme-preset-btn.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+.theme-tpl-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.theme-tpl-select {
+  flex: 1;
+  min-width: 0;
+  background: #0b1120;
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 10.5px;
+}
+.theme-groups-scroll {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+.theme-group {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(51, 65, 85, 0.55);
+  border-radius: 5px;
+  padding: 6px 7px;
+}
+.theme-group-title {
+  font-size: 10px;
+  font-weight: 700;
+  color: #94a3b8;
+  letter-spacing: 0.03em;
+  margin-bottom: 5px;
+}
+.theme-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px 8px;
+}
+.theme-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.theme-field-wide {
+  grid-column: span 2;
+}
+.theme-color-inp {
+  width: 28px;
+  height: 19px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: transparent;
+  cursor: pointer;
+}
+.theme-range-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  max-width: 170px;
+}
+.theme-range-wrap input[type="range"] {
+  flex: 1;
+  accent-color: #38bdf8;
+}
+.theme-range-wrap b {
+  font-size: 10px;
+  color: var(--text-primary);
+  min-width: 32px;
+  text-align: right;
+}

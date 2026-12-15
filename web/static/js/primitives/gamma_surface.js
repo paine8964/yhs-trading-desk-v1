@@ -5,6 +5,8 @@
  *  - Incremental 1px-per-column offscreen canvas buffer + bilinear viewport stretch for 60 FPS pan/zoom
  */
 
+import { hexToRgb } from "../theme_studio.js";
+
 function clamp01(x) {
   return x < 0 ? 0 : x > 1 ? 1 : x;
 }
@@ -40,32 +42,38 @@ export function resolveTimeCoordinate(timeScale, barTimes, tfMin, targetSec) {
   return cx !== null && Number.isFinite(cx) ? cx : null;
 }
 
-function mapGexColor(valMusd, scaleMusd, isStale) {
+function mapGexColor(valMusd, scaleMusd, isStale, theme) {
   if (!Number.isFinite(valMusd) || Math.abs(valMusd) < 0.02) {
     return [0, 0, 0, 0];
   }
   const norm = Math.tanh(Math.abs(valMusd) / Math.max(1.0, scaleMusd));
-  const intensity = Math.pow(clamp01(norm), 0.78);
+  const intensity = Math.pow(clamp01(norm), 1.12);
   if (intensity < 0.04) return [0, 0, 0, 0];
+  const core = Math.pow(clamp01((intensity - 0.52) / 0.48), 1.4);
+  const opScale = Math.max(0.2, Math.min(1.0, Number(theme?.gamma_opacity ?? 0.78))) / 0.78;
+
+  const basePos = hexToRgb(theme?.gamma_pos, [30, 200, 240]);
+  const baseNeg = hexToRgb(theme?.gamma_neg, [245, 158, 11]);
+  const base = valMusd > 0 ? basePos : baseNeg;
 
   if (isStale) {
-    const lum = valMusd >= 0 ? 130 : 102;
-    return [lum, lum + 8, lum + 16, Math.round(intensity * 135)];
-  }
-
-  if (valMusd > 0) {
-    // Electric Blue / Deep Cyan-Teal (matching Figure 1 positive bands)
-    const r = Math.round(6 + intensity * 26);
-    const g = Math.round(78 + intensity * 124);
-    const b = Math.round(115 + intensity * 135);
-    const a = Math.round(32 + intensity * 168);
+    // Desaturate base hue toward neutral slate while keeping polarity readable
+    const gray = Math.round(base[0] * 0.3 + base[1] * 0.59 + base[2] * 0.11);
+    const desat = (ch) => Math.round(ch * 0.48 + gray * 0.52);
+    const f = 0.45 + intensity * 0.55;
+    const r = Math.min(255, Math.round(desat(base[0]) * f + core * 36));
+    const g = Math.min(255, Math.round(desat(base[1]) * f + core * 36));
+    const b = Math.min(255, Math.round(desat(base[2]) * f + core * 36));
+    const a = Math.min(230, Math.round((12 + intensity * 106) * opScale));
     return [r, g, b, a];
   }
-  // Lava Gold / Warm Amber (matching Figure 1 negative bands)
-  const r = Math.round(138 + intensity * 112);
-  const g = Math.round(82 + intensity * 86);
-  const b = Math.round(12 + intensity * 22);
-  const a = Math.round(32 + intensity * 168);
+
+  // Deep base -> vivid hue -> bright core highlight at peak walls
+  const f = 0.36 + intensity * 0.64;
+  const r = Math.min(255, Math.round(base[0] * f + (255 - base[0]) * core * 0.42));
+  const g = Math.min(255, Math.round(base[1] * f + (255 - base[1]) * core * 0.42));
+  const b = Math.min(255, Math.round(base[2] * f + (255 - base[2]) * core * 0.42));
+  const a = Math.min(242, Math.round((14 + intensity * 150) * opScale));
   return [r, g, b, a];
 }
 
@@ -89,8 +97,9 @@ class GammaSurfaceRenderer {
       if (w <= 0 || h <= 0) return;
 
       const ts = chart.timeScale();
-      const yTop = series.priceToCoordinate(p._yGrid[p._yGrid.length - 1]);
-      const yBot = series.priceToCoordinate(p._yGrid[0]);
+      const halfStep = 0.5 * (p._yGrid[1] - p._yGrid[0]);
+      const yTop = series.priceToCoordinate(p._yGrid[p._yGrid.length - 1] + halfStep);
+      const yBot = series.priceToCoordinate(p._yGrid[0] - halfStep);
       if (yTop === null || yBot === null || !Number.isFinite(yTop) || !Number.isFinite(yBot)) {
         return;
       }
@@ -102,7 +111,7 @@ class GammaSurfaceRenderer {
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
 
-      // Draw contiguous runs of 1m columns via offscreen canvas slices aligned across ALL timeframes (1m..60m)
+      // Draw contiguous runs of 1m columns in a single drawImage call (zero alpha-overlap vertical seams)
       const times = p._liveCol ? [...p._colTimes, p._liveCol.col_time_sec] : p._colTimes;
       const barTimes = p._state.barTimes || [];
       const tfMin = p._state.tfMin || 1;
@@ -116,7 +125,7 @@ class GammaSurfaceRenderer {
       let colHalfW = 3;
       for (let i = 1; i < n; i++) {
         if (xs[i] !== null && xs[i - 1] !== null && xs[i] > xs[i - 1]) {
-          colHalfW = Math.max(1.5, Math.min(24, (xs[i] - xs[i - 1]) * 0.52));
+          colHalfW = Math.max(1.5, Math.min(24, (xs[i] - xs[i - 1]) * 0.5));
           break;
         }
       }
@@ -128,14 +137,40 @@ class GammaSurfaceRenderer {
       }
 
       const nRows = p._yGrid.length;
-      for (let i = 0; i < n; i++) {
-        const xMid = xs[i];
-        if (xMid === null) continue;
-        const left = i > 0 && xs[i - 1] !== null ? 0.5 * (xs[i - 1] + xMid) : xMid - colHalfW;
-        const right = i + 1 < n && xs[i + 1] !== null ? 0.5 * (xMid + xs[i + 1]) : xMid + colHalfW;
-        if (right < 0 || left > w) continue;
+      let runStart = -1;
+      const flushRun = (startIdx, endIdx) => {
+        if (startIdx < 0 || endIdx < startIdx) return;
+        const left =
+          startIdx > 0 && xs[startIdx - 1] !== null
+            ? 0.5 * (xs[startIdx - 1] + xs[startIdx])
+            : xs[startIdx] - colHalfW;
+        const right =
+          endIdx + 1 < n && xs[endIdx + 1] !== null
+            ? 0.5 * (xs[endIdx] + xs[endIdx + 1])
+            : xs[endIdx] + colHalfW;
+        if (right < 0 || left > w) return;
+        const runLen = endIdx - startIdx + 1;
         const sliceW = Math.max(1, right - left);
-        ctx.drawImage(off, i, 0, 1, nRows, left, drawY, sliceW + 0.4, drawH);
+        ctx.drawImage(off, startIdx, 0, runLen, nRows, left, drawY, sliceW, drawH);
+      };
+
+      for (let i = 0; i < n; i++) {
+        if (xs[i] === null) {
+          if (runStart >= 0) {
+            flushRun(runStart, i - 1);
+            runStart = -1;
+          }
+          continue;
+        }
+        if (runStart < 0) {
+          runStart = i;
+        } else if (i > runStart && xs[i - 1] !== null && times[i] - times[i - 1] > 180) {
+          flushRun(runStart, i - 1);
+          runStart = i;
+        }
+      }
+      if (runStart >= 0) {
+        flushRun(runStart, n - 1);
       }
 
       if (p._isStale) {
@@ -148,7 +183,7 @@ class GammaSurfaceRenderer {
         ctx.strokeRect(bx, by, 210, 20);
         ctx.font = "600 10px 'JetBrains Mono', monospace";
         ctx.fillStyle = "#fda4af";
-        ctx.fillText("⚠ 底仓数据延迟 · 热图已置灰", bx + 8, by + 13);
+        ctx.fillText("⚠ 底仓数据延迟 · 低饱和显示", bx + 8, by + 13);
       }
 
       ctx.restore();
@@ -186,6 +221,13 @@ export class GammaSurfacePrimitive {
     this._scaleMusd = 25.0;
     this._dirtyCanvas = true;
     this._offCanvas = null;
+    this._theme = null;
+  }
+
+  setTheme(theme) {
+    this._theme = theme || null;
+    this._dirtyCanvas = true;
+    if (this._requestUpdate) this._requestUpdate();
   }
 
   attached({ chart, series, requestUpdate }) {
@@ -324,7 +366,7 @@ export class GammaSurfacePrimitive {
       for (let r = 0; r < nRows; r++) {
         const gridIdx = nRows - 1 - r;
         const val = Number(colVals[gridIdx] ?? 0);
-        const [cr, cg, cb, ca] = mapGexColor(val, this._scaleMusd, this._isStale);
+        const [cr, cg, cb, ca] = mapGexColor(val, this._scaleMusd, this._isStale, this._theme);
         const offset = (r * nCols + c) * 4;
         buf[offset] = cr;
         buf[offset + 1] = cg;

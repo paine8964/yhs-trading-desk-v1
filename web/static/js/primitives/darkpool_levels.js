@@ -4,6 +4,8 @@
  *  - Label badge: "DP 7318.2 · 1.19M"
  */
 
+import { hexRgba } from "../theme_studio.js";
+
 function formatVolumeShort(vol) {
   if (!Number.isFinite(vol)) return "--";
   const abs = Math.abs(vol);
@@ -74,10 +76,11 @@ class DarkPoolLevelsRenderer {
         const isExt = Boolean(lvl.is_extended);
         const weight = Number.isFinite(offVol) ? Math.max(0.15, Math.min(1, offVol / maxOff)) : 0.4;
 
+        const dpHex = p._theme?.darkpool || "#60a5fa";
         ctx.save();
         ctx.strokeStyle = isExt
           ? "rgba(148, 163, 184, 0.34)"
-          : `rgba(96, 165, 250, ${(0.35 + weight * 0.48).toFixed(2)})`;
+          : hexRgba(dpHex, 0.35 + weight * 0.48);
         ctx.lineWidth = isExt ? 1 : 1.1 + weight * 1.1;
         ctx.setLineDash(isExt ? [2, 5] : [6, 4]);
         ctx.beginPath();
@@ -105,13 +108,13 @@ class DarkPoolLevelsRenderer {
         const boxY = Math.round(y - boxH / 2);
 
         ctx.fillStyle = isExt ? "rgba(15, 23, 42, 0.72)" : "rgba(12, 20, 36, 0.88)";
-        ctx.strokeStyle = isExt ? "rgba(100, 116, 139, 0.45)" : "rgba(96, 165, 250, 0.65)";
+        ctx.strokeStyle = isExt ? "rgba(100, 116, 139, 0.45)" : hexRgba(dpHex, 0.65);
         ctx.lineWidth = 1;
         drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 3);
         ctx.fill();
         ctx.stroke();
 
-        ctx.fillStyle = isExt ? "#94a3b8" : "#bfdbfe";
+        ctx.fillStyle = isExt ? "#94a3b8" : dpHex;
         ctx.textBaseline = "middle";
         ctx.textAlign = "left";
         ctx.fillText(label, boxX + padX, boxY + boxH / 2 + 0.5);
@@ -146,6 +149,12 @@ export class DarkPoolLevelsPrimitive {
       sourceTicker: "SPY",
       levels: [],
     };
+    this._theme = null;
+  }
+
+  setTheme(theme) {
+    this._theme = theme || null;
+    if (this._requestUpdate) this._requestUpdate();
   }
 
   attached({ chart, series, requestUpdate }) {

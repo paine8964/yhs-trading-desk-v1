@@ -395,7 +395,9 @@ class IctSuiteRenderer {
           const yExt = series.priceToCoordinate(sr.extreme);
           if (x1 === null || x2 === null || y === null) continue;
 
-          const col = sr.is_high ? "#f43f5e" : "#10b981";
+          const ictBull = this._p._theme?.ict_bull || "#10b981";
+          const ictBear = this._p._theme?.ict_bear || "#f43f5e";
+          const col = sr.is_high ? ictBear : ictBull;
           ctx.save();
           ctx.strokeStyle = col;
           ctx.globalAlpha = 0.78;
@@ -485,7 +487,9 @@ class IctSuiteRenderer {
           const y = series.priceToCoordinate(cr.price);
           if (x1 === null || x2 === null || y === null || y < 8 || y > h - 8) continue;
 
-          const col = cr.dir === 1 ? "#3b82f6" : "#f43f5e";
+          const ictBull = this._p._theme?.ict_bull || "#3b82f6";
+          const ictBear = this._p._theme?.ict_bear || "#f43f5e";
+          const col = cr.dir === 1 ? ictBull : ictBear;
           ctx.save();
           ctx.strokeStyle = col;
           ctx.globalAlpha = cr.invalidated ? 0.38 : cr.is_htf ? 0.92 : 0.72;
@@ -634,6 +638,14 @@ export class IctSuitePrimitive {
       subFlags: loadIctSubFlags(),
       rightBarsEnabled: true,
     };
+    this._theme = null;
+  }
+
+  setTheme(theme) {
+    this._theme = theme || null;
+    if (this._requestUpdate) {
+      this._requestUpdate();
+    }
   }
 
   attached({ chart, series, requestUpdate }) {

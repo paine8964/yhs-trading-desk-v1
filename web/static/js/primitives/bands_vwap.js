@@ -9,6 +9,8 @@
  * Plus a lightweight ISeriesPrimitive rendering inline right-end tags (-1σ 7307, +1σ 7347, VWAP).
  */
 
+import { hexRgba } from "../theme_studio.js";
+
 export function formatCompactUsd(val, signed = false) {
   if (!Number.isFinite(val)) return "--";
   const sign = val < 0 ? "-" : signed && val > 0 ? "+" : "";
@@ -607,10 +609,15 @@ export class BandsVwapManager {
   }
 
   _refreshEndLabels() {
-    const f = this._lastFlags;
+    const f = this._lastFlags || {};
     const pts = this._latestPoints || {};
     const items = [];
     const fmtPx = (v) => (v >= 1000 ? v.toFixed(0) : v.toFixed(2));
+
+    const th = this._theme || {};
+    const emCol = th.em_band || "#7c9bc8";
+    const vwapCol = th.vwap || "#eab308";
+    const fvwapCol = th.flow_vwap || "#fb923c";
 
     if (f.em_cone && pts.coneUp?.length) {
       const last = pts.coneUp[pts.coneUp.length - 1];
@@ -619,7 +626,7 @@ export class BandsVwapManager {
         time: last.time,
         value: last.value,
         label: `+1σ ${fmtPx(last.value)}`,
-        color: "#7c9bc8",
+        color: emCol,
         bg: "rgba(22, 32, 50, 0.72)",
       });
     }
@@ -630,7 +637,7 @@ export class BandsVwapManager {
         time: last.time,
         value: last.value,
         label: `-1σ ${fmtPx(last.value)}`,
-        color: "#7c9bc8",
+        color: emCol,
         bg: "rgba(22, 32, 50, 0.72)",
       });
     }
@@ -641,7 +648,7 @@ export class BandsVwapManager {
         time: last.time,
         value: last.value,
         label: `日+1σ ${fmtPx(last.value)}`,
-        color: "#94a3b8",
+        color: emCol,
         bg: "rgba(22, 32, 50, 0.72)",
       });
     }
@@ -652,17 +659,17 @@ export class BandsVwapManager {
         time: last.time,
         value: last.value,
         label: `日-1σ ${fmtPx(last.value)}`,
-        color: "#94a3b8",
+        color: emCol,
         bg: "rgba(22, 32, 50, 0.72)",
       });
     }
     if (f.spx_vwap && pts.spxVwapPts?.length) {
       const last = pts.spxVwapPts[pts.spxVwapPts.length - 1];
-      items.push({ series: this.spxVwapSeries, time: last.time, value: last.value, label: `VWAP ${last.value.toFixed(1)}`, color: "#eab308" });
+      items.push({ series: this.spxVwapSeries, time: last.time, value: last.value, label: `VWAP ${last.value.toFixed(1)}`, color: vwapCol });
     }
     if (f.flow_vwap && pts.flowVwapPts?.length) {
       const last = pts.flowVwapPts[pts.flowVwapPts.length - 1];
-      items.push({ series: this.flowVwapSeries, time: last.time, value: last.value, label: `F-VWAP ${last.value.toFixed(1)}`, color: "#fb923c" });
+      items.push({ series: this.flowVwapSeries, time: last.time, value: last.value, label: `F-VWAP ${last.value.toFixed(1)}`, color: fvwapCol });
     }
     this.endLabelsPrimitive.setItems(
       this.chart,
@@ -670,5 +677,21 @@ export class BandsVwapManager {
       items,
       Boolean(f.right_bars)
     );
+  }
+
+  setTheme(theme) {
+    this._theme = theme || null;
+    if (!theme) return;
+    const emRgba = hexRgba(theme.em_band || "#7494c4", 0.34);
+    const emSessRgba = hexRgba(theme.em_band || "#818cf8", 0.44);
+    this.coneUpSeries.applyOptions({ color: emRgba });
+    this.coneDownSeries.applyOptions({ color: emRgba });
+    this.sessionUpSeries.applyOptions({ color: emSessRgba });
+    this.sessionDownSeries.applyOptions({ color: emSessRgba });
+    this.spxVwapSeries.applyOptions({ color: theme.vwap || "#eab308" });
+    this.flowVwapSeries.applyOptions({ color: theme.flow_vwap || "#fb923c" });
+    this.cNetSeries.applyOptions({ color: theme.c_net || "#22d3ee" });
+    this.pNetSeries.applyOptions({ color: theme.p_net || "#a855f7" });
+    this._refreshEndLabels();
   }
 }
