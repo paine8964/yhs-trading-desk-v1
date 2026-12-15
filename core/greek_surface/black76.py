@@ -7,6 +7,7 @@ import math
 ACT365_SECONDS: float = 365.0 * 86_400.0
 ACT365_MINUTES: float = 365.0 * 1_440.0
 MIN_TAU_YEARS: float = 14.0 / ACT365_MINUTES
+MIN_GAMMA_TAU_YEARS: float = 1.0 / ACT365_MINUTES
 
 _INV_SQRT_2PI: float = 1.0 / math.sqrt(2.0 * math.pi)
 _INV_SQRT_2: float = 1.0 / math.sqrt(2.0)
@@ -52,10 +53,17 @@ def b76_delta_diff(
 
 
 def effective_tau_years(raw_tau_years: float) -> float:
-    """Clamp remaining time to at least 14 minutes (14 / 525,600 yr) to prevent tail blowup."""
+    """Clamp remaining time to at least 14 minutes (14 / 525,600 yr) to prevent Vanna/Charm tail blowup."""
     if not math.isfinite(raw_tau_years):
         return MIN_TAU_YEARS
     return max(MIN_TAU_YEARS, raw_tau_years)
+
+
+def gamma_tau_years(raw_tau_years: float) -> float:
+    """Clamp remaining time to at least 1 minute for accurate final-14m 0DTE Gamma inversion/revaluation."""
+    if not math.isfinite(raw_tau_years):
+        return MIN_GAMMA_TAU_YEARS
+    return max(MIN_GAMMA_TAU_YEARS, raw_tau_years)
 
 
 def b76_call_delta(

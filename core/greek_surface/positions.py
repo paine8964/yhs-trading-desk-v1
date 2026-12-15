@@ -13,6 +13,7 @@ from core.greek_surface.black76 import (
     ACT365_SECONDS,
     b76_gamma_vanna_charm,
     effective_tau_years,
+    gamma_tau_years,
 )
 from core.greek_surface.contracts import (
     ExpirySlotBook,
@@ -96,7 +97,7 @@ def _invert_strike_position(
 ) -> StrikePosition:
     gamma, _, _ = b76_gamma_vanna_charm(forward_usd, strike_usd, tau_eff, sigma)
     denom = gamma * forward_usd * forward_usd
-    if denom < 1e-4 * forward_usd or not math.isfinite(denom):
+    if denom < 1e-7 * forward_usd or not math.isfinite(denom):
         net_contracts: float | None = None
     else:
         net_contracts = gex_1pct_usd / denom
@@ -196,7 +197,7 @@ class DualSlotPositionStore:
         # 1. 0DTE slot: NEVER substitute next_exp when upstream drops 0DTE row before 16:00 ET
         if has_0dte:
             tau_0 = expiry_tau_years(session_date_et, source_ts)
-            tau_eff_0 = effective_tau_years(tau_0)
+            tau_eff_0 = gamma_tau_years(tau_0)
             strikes_0: dict[float, StrikePosition] = {}
             for k_val, gex_val in sorted(by_exp[session_date_et].items()):
                 sig = resolve_strike_iv(
@@ -275,28 +276,62 @@ class DualSlotPositionStore:
         if book is None or book.expiration is None:
             return (None, {})
 
-        if slot != "0dte" or not self._flow_deltas_0dte:
+        fwd = max(1e-6, vol.forward_usd if vol.forward_usd > 0 else vol.spot_usd)
+        has_flow = slot == "0dte" and bool(self._flow_deltas_0dte)
+        same_ts = (
+            book.source_at_utc is not None
+            and abs((now_utc - book.source_at_utc).total_seconds()) < 1.0
+        )
+        same_spot = abs(fwd - book.anchor_spot) < 1e-4
+        if not has_flow and same_ts and same_spot:
             return (book, dict(book.strikes))
 
-        merged_gex: dict[float, float] = {
-            k: pos.gex_1pct_usd for k, pos in book.strikes.items()
-        }
-        for k_val, dgex in self._flow_deltas_0dte.items():
-            merged_gex[k_val] = merged_gex.get(k_val, 0.0) + dgex
+        tau_now = gamma_tau_years(expiry_tau_years(book.expiration, now_utc))
+        all_keys: set[float] = set(book.strikes.keys())
+        if has_flow:
+            all_keys.update(self._flow_deltas_0dte.keys())
 
-        tau_now = effective_tau_years(expiry_tau_years(book.expiration, now_utc))
-        fwd = max(1e-6, vol.forward_usd if vol.forward_usd > 0 else vol.spot_usd)
-
+        sqrt_tau = math.sqrt(tau_now)
+        inv_sqrt_2pi = 0.3989422804014327
         sorted_iv_keys = sorted(vol.strike_ivs.keys()) if vol.strike_ivs else None
+        use_mny = slot == "next"
+        atm_unchanged = abs(vol.atm_iv - book.anchor_atm_iv) < 1e-4
         out: dict[float, StrikePosition] = {}
-        for k_val in sorted(merged_gex.keys()):
+        for k_val in sorted(all_keys):
             base_pos = book.strikes.get(k_val)
-            gex_val = merged_gex[k_val]
-            if base_pos is not None and gex_val == base_pos.gex_1pct_usd:
-                out[k_val] = base_pos
+            dgex = self._flow_deltas_0dte.get(k_val, 0.0) if has_flow else 0.0
+            if base_pos is not None and not use_mny and atm_unchanged:
+                sig = base_pos.sigma
             else:
                 sig = resolve_strike_iv(
-                    k_val, vol, anchor_atm_iv=book.anchor_atm_iv, sorted_keys=sorted_iv_keys
+                    k_val,
+                    vol,
+                    anchor_atm_iv=book.anchor_atm_iv,
+                    use_moneyness=use_mny,
+                    ref_forward_usd=fwd,
+                    sorted_keys=sorted_iv_keys,
                 )
-                out[k_val] = _invert_strike_position(k_val, gex_val, fwd, tau_now, sig)
+            if base_pos is not None and base_pos.net_contracts is not None:
+                sig_sqrt_t = sig * sqrt_tau
+                if sig_sqrt_t > 1e-9 and k_val > 0.0:
+                    d1 = (math.log(fwd / k_val) + 0.5 * sig * sig * tau_now) / sig_sqrt_t
+                    gamma_now = (inv_sqrt_2pi * math.exp(-0.5 * d1 * d1)) / (fwd * sig_sqrt_t)
+                    revalued_base = base_pos.net_contracts * gamma_now * fwd * fwd
+                    if not math.isfinite(revalued_base):
+                        revalued_base = base_pos.gex_1pct_usd
+                else:
+                    revalued_base = 0.0
+            else:
+                revalued_base = base_pos.gex_1pct_usd if base_pos is not None else 0.0
+
+            total_gex = revalued_base + dgex
+            if dgex == 0.0 and base_pos is not None:
+                out[k_val] = StrikePosition(
+                    strike_usd=k_val,
+                    gex_1pct_usd=total_gex,
+                    sigma=sig,
+                    net_contracts=base_pos.net_contracts,
+                )
+            else:
+                out[k_val] = _invert_strike_position(k_val, total_gex, fwd, tau_now, sig)
         return (book, out)

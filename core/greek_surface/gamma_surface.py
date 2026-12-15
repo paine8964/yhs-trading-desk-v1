@@ -39,11 +39,15 @@ def smooth_strike_density_musd(
     spot_usd: float,
     kernel_rel_bw: float = 0.0012,
 ) -> tuple[float, ...]:
-    """Mass-conserving Gaussian smoothing adapting local bandwidth to mixed strike spacings.
+    """Mass-conserving narrow-ridge Gaussian projection onto ``y_grid``.
 
-    Each grid cell receives ``sum_i (GEX_i / 1e6) * (dy / (sqrt(2*pi) * h_i)) * exp(-0.5 * ((y - K_i)/h_i)^2)``,
-    preserving total dollar exposure ``sum_y col[y] == sum_i GEX_i ($M)`` without inflating wide-spaced wing strikes.
+    Uses a local narrow bandwidth ``h_i = max(0.55 * dy, 0.30 * dk)`` (~1.5pt for 5pt SPX strikes)
+    with exact discrete normalization so:
+      - Total dollar exposure ``sum_y col[y] == sum_i GEX_i ($M)`` is strictly conserved;
+      - Each strike forms a smooth luminous ridge centered on ``K_i``;
+      - Adjacent same-sign strikes naturally exhibit a ~50% softer trough at the midpoint ``K_i + dk/2``.
     """
+    del spot_usd, kernel_rel_bw
     n_grid = len(y_grid)
     if n_grid == 0:
         return ()
@@ -51,7 +55,7 @@ def smooth_strike_density_musd(
         return (0.0,) * n_grid
 
     dy = y_grid[1] - y_grid[0]
-    base_bw = max(dy, spot_usd * max(0.0002, kernel_rel_bw))
+    min_h = max(1e-6, 0.55 * dy)
     sorted_ks = sorted(strikes_gex_usd.keys())
     n_k = len(sorted_ks)
 
@@ -61,7 +65,7 @@ def smooth_strike_density_musd(
         if gex_usd == 0.0 or not math.isfinite(gex_usd):
             continue
         if n_k == 1:
-            dk = base_bw
+            dk = 2.0 * dy
         elif idx == 0:
             dk = sorted_ks[1] - sorted_ks[0]
         elif idx == n_k - 1:
@@ -69,19 +73,27 @@ def smooth_strike_density_musd(
         else:
             dk = 0.5 * (sorted_ks[idx + 1] - sorted_ks[idx - 1])
 
-        h_i = max(base_bw, 0.85 * dk)
+        h_i = max(min_h, 0.30 * dk)
         cutoff = 4.2 * h_i
         j_lo = bisect_left(y_grid, k_val - cutoff)
         j_hi = bisect_right(y_grid, k_val + cutoff)
         if j_lo >= j_hi:
             continue
 
-        gex_musd = gex_usd * 1e-6
-        norm_factor = gex_musd * (dy * _INV_SQRT_2PI / h_i)
         inv_2h2 = -0.5 / (h_i * h_i)
+        weights: list[float] = []
+        w_sum = 0.0
         for j in range(j_lo, j_hi):
             diff = y_grid[j] - k_val
-            acc[j] += norm_factor * math.exp(diff * diff * inv_2h2)
+            w = math.exp(diff * diff * inv_2h2)
+            weights.append(w)
+            w_sum += w
+        if w_sum <= 0.0:
+            continue
+
+        scale = (gex_usd * 1e-6) / w_sum
+        for offset, w in enumerate(weights):
+            acc[j_lo + offset] += scale * w
 
     return tuple(round(v, 4) for v in acc)
 

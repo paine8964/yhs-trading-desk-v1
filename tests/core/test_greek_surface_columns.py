@@ -81,10 +81,45 @@ def test_dual_slot_strict_isolation_and_0dte_drop_guard() -> None:
     assert b_0dte_after is not None
     assert b_0dte_after.expiration == session_day
     assert b_0dte_after.source_dropped is True
-    # 0DTE book was NOT overwritten with next_day's 55M/95M strikes!
+    # 0DTE book was NOT overwritten with next_day's 55M/95M strikes; net_contracts strictly preserved
     assert set(s_0dte_after.keys()) == {7000.0, 7025.0}
-    assert s_0dte_after[7000.0].gex_1pct_usd == pytest.approx(120_000_000.0)
+    assert s_0dte_after[7000.0].net_contracts == pytest.approx(s_0dte[7000.0].net_contracts)
+    assert s_0dte_after[7000.0].gex_1pct_usd != pytest.approx(55_000_000.0)
     assert b_next_after is not None and s_next_after[7000.0].gex_1pct_usd == pytest.approx(55_000_000.0)
+
+
+def test_live_spot_tau_revaluation_shifts_peak_to_atm_strike() -> None:
+    """When spot drops 20pt near expiration, the old ATM strike decays and the new ATM strike dominates."""
+    from core.greek_surface.positions import DualSlotPositionStore
+
+    store = DualSlotPositionStore()
+    session_day = date(2026, 12, 15)
+    t_anchor = datetime(2026, 12, 15, 20, 50, 0, tzinfo=timezone.utc)  # 15:50 ET (10m left)
+    vol_anchor = _make_vol(t_anchor, spot=6915.0, atm_iv=0.18)
+
+    # At 15:50 ET (spot=6915), 6915 is ATM (-$100M) and 6900 is 15pt OTM (-$5M, actually large net_contracts!)
+    snap = DealerHeatmapSnapshot(
+        ticker="SPX",
+        generated_at_utc=t_anchor,
+        source_at_utc=t_anchor,
+        spot_usd=6915.0,
+        expirations=[session_day],
+        cells=[
+            DealerHeatmapCell(strike_usd=6915.0, expiration=session_day, net_dealer_gex_usd=-100_000_000.0),
+            DealerHeatmapCell(strike_usd=6900.0, expiration=session_day, net_dealer_gex_usd=-15_000_000.0),
+        ],
+        is_full_matrix=True,
+    )
+    store.ingest_heatmap(snap, session_day, vol_anchor, is_pro_plus=True)
+
+    # At 15:58 ET (2m left), spot drops to 6899.0 (right on 6900, 16pt below 6915)
+    t_live = datetime(2026, 12, 15, 20, 58, 0, tzinfo=timezone.utc)
+    vol_live = _make_vol(t_live, spot=6899.0, atm_iv=0.18)
+    _, s_live = store.effective_strikes("0dte", vol_live, t_live)
+
+    # 6915 decays dramatically (~95%) as it moves 16pt OTM; 6900 explodes into the dominant strike
+    assert abs(s_live[6900.0].gex_1pct_usd) > abs(s_live[6915.0].gex_1pct_usd) * 5.0
+    assert abs(s_live[6915.0].gex_1pct_usd) < 10_000_000.0
 
 
 def test_mass_conserving_kernel_handles_mixed_spx_spacings() -> None:

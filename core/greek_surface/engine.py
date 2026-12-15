@@ -377,6 +377,26 @@ class GreekSurfaceEngine:
             )
         return avail
 
+    def get_live_dealer_profile(
+        self, ticker: str, slot: str = "0dte"
+    ) -> dict[str, float]:
+        """Return live spot/tau-revalued strike GEX profile for right-axis bars."""
+        norm_tk = ticker.strip().upper()
+        norm_slot = slot if slot in _VALID_SLOTS else "0dte"
+        st = self._tickers.get(norm_tk)
+        if st is None or st.last_spot is None:
+            return {}
+        now_utc = st.last_ts or datetime.now(timezone.utc)
+        vol_now = self._current_vol(st, now_utc, st.last_spot)
+        book, strikes = st.positions.effective_strikes(norm_slot, vol_now, now_utc)
+        if book is None or not strikes:
+            return {}
+        return {
+            f"{k:.1f}": pos.gex_1pct_usd
+            for k, pos in strikes.items()
+            if math.isfinite(pos.gex_1pct_usd) and abs(pos.gex_1pct_usd) >= 1.0
+        }
+
     def get_matrix_payload(self, ticker: str, slot: str = "0dte") -> dict[str, Any]:
         norm_tk = ticker.strip().upper()
         norm_slot = slot if slot in _VALID_SLOTS else "0dte"

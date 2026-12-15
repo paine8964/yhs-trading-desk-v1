@@ -265,9 +265,15 @@ class _CpNetFlowPlugin:
 class _RightProfilePlugin:
     plugin_id = "right_profile"
 
-    def __init__(self, gex: GexFusionEngine, flow_ladder: SpxFlowLadderEngine) -> None:
+    def __init__(
+        self,
+        gex: GexFusionEngine,
+        flow_ladder: SpxFlowLadderEngine,
+        greek_surface: GreekSurfaceEngine | None = None,
+    ) -> None:
         self._gex = gex
         self._flow = flow_ladder
+        self._greek_surface = greek_surface
 
     def reset(self) -> None:
         # GexFusionEngine & SpxFlowLadderEngine resets are already owned by dedicated plugins.
@@ -278,6 +284,12 @@ class _RightProfilePlugin:
         delta_win_min = params.get("delta_win_min")
         gex_state = self._gex.latest(norm)
         dealer = dict(gex_state.dealer_profile) if gex_state else {}
+        if norm == "SPX" and self._greek_surface is not None:
+            live_dealer = self._greek_surface.get_live_dealer_profile(
+                norm, slot=str(params.get("greek_slot") or "0dte")
+            )
+            if live_dealer:
+                dealer = live_dealer
         standard_oi = dict(gex_state.standard_oi_profile) if gex_state else {}
         divergent = list(gex_state.divergent_strikes) if gex_state else []
         delta_thrust = (
@@ -375,7 +387,7 @@ class CoreEngine:
         )
         self.registry.register(_VwapPlugin(self.vwap))
         self.registry.register(_CpNetFlowPlugin(self.flow_ladder))
-        self.registry.register(_RightProfilePlugin(self.gex, self.flow_ladder))
+        self.registry.register(_RightProfilePlugin(self.gex, self.flow_ladder, self.greek_surface))
         self.registry.register(_DarkPoolPlugin(self.darkpool))
         if enable_spatial_field_overlay:
             self.registry.register(
@@ -1241,6 +1253,7 @@ class CoreEngine:
         snap = self._parse_dealer_heatmap_snapshot(norm_ticker, data, event_ts)
         if snap is None:
             return
+        self.gex.on_dealer_heatmap(snap)
         self.spatial_field.on_dealer_heatmap_live_gex(snap)
         if norm_ticker == "SPX" and not self._defer_greek_surface:
             self.greek_surface.on_heatmap_snapshot(snap, is_pro_plus=True)

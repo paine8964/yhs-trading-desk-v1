@@ -269,7 +269,7 @@ async def test_same_day_bootstrap_reconnect_preserves_frozen_columns_and_today_c
     gex_post_reconnect = engine.greek_surface._tickers["SPX"].positions.effective_strikes(
         "0dte",
         engine.greek_surface._tickers["SPX"].latest_vol,
-        datetime(2026, 12, 14, 14, 44, 10, tzinfo=timezone.utc),
+        datetime(2026, 12, 14, 14, 42, 30, tzinfo=timezone.utc),
     )[1][7000.0].gex_1pct_usd
     assert gex_post_reconnect == pytest.approx(gex_after_flow)
 
