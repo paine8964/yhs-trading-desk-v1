@@ -26,6 +26,7 @@ from core.engine.schemas import (
     to_dict,
 )
 from core.flow_pulse.ladder import SpxFlowLadderEngine
+from core.greek_surface import GreekSurfaceEngine, VolSurfaceInput
 from core.market_bars.aggregator import MultiTfBarAggregator
 from core.market_bars.vwap import SpxVwapCalculator
 from core.options_math.bsm import bsm_greeks, estimate_forward_and_atm_iv, tau_years_act365
@@ -348,6 +349,7 @@ class CoreEngine:
         spatial_track_mode: str = "auto",
         enable_spatial_field_overlay: bool = False,
         enable_flow_ladder: bool = True,
+        enable_greek_surface: bool = True,
     ) -> None:
         self._lock = threading.RLock()
         self._enable_flow_ladder = bool(enable_flow_ladder)
@@ -358,8 +360,10 @@ class CoreEngine:
         self.flow_ladder = SpxFlowLadderEngine()
         self.darkpool = DarkPoolLevelsEngine()
         self.spatial_field = SpatialFieldEngine(track_mode=spatial_track_mode)
+        self.greek_surface = GreekSurfaceEngine()
         self._em_trackers: dict[str, ExpectedMoveTracker] = {}
         self._flow_vwap_differ = FlowAggregateDiffer(max_size=10_000)
+        self._greek_flow_differ = FlowAggregateDiffer(max_size=10_000)
 
         self.registry = PluginRegistry()
         self.registry.register(_GexWallsPlugin(self.gex))
@@ -394,6 +398,8 @@ class CoreEngine:
         self._flow_event_ts: datetime | None = None
         self._flow_bsm_ctx: tuple[datetime, datetime, float, float] | None = None
         self._flow_bsm_cache: dict[tuple[float, float, str], float] = {}
+        self._flow_gamma_cache: dict[tuple[float, float], float] = {}
+        self._defer_greek_surface: bool = not bool(enable_greek_surface)
 
     def reset(self) -> None:
         """Reset all clocks, Layer-1 engines, plugin states, and caches."""
@@ -402,7 +408,9 @@ class CoreEngine:
             self.bars.reset()
             self.registry.reset_all()
             self.spatial_field.reset()
+            self.greek_surface.reset()
             self._flow_vwap_differ.clear()
+            self._greek_flow_differ.clear()
             self._events.clear()
             self.last_applied_seq = 0
             self._last_spot.clear()
@@ -414,6 +422,7 @@ class CoreEngine:
             self._flow_event_ts = None
             self._flow_bsm_ctx = None
             self._flow_bsm_cache.clear()
+            self._flow_gamma_cache.clear()
 
     def _get_em_tracker(self, norm_ticker: str) -> ExpectedMoveTracker:
         tracker = self._em_trackers.get(norm_ticker)
@@ -517,84 +526,111 @@ class CoreEngine:
             self.spatial_field.on_index_tick(
                 norm_ticker, latest_bar.bar_start_utc, float(latest_bar.close)
             )
+            if norm_ticker == "SPX" and not self._defer_greek_surface:
+                self.greek_surface.on_spot_tick(
+                    norm_ticker, latest_bar.bar_start_utc, float(latest_bar.close)
+                )
 
-    def hydrate_from_bootstrap(self, boot: dict[str, Any]) -> None:
+    def hydrate_from_bootstrap(
+        self, boot: dict[str, Any], *, defer_greek_surface: bool = False
+    ) -> None:
         """Warm-start CoreEngine from Dell `GET /bootstrap/{ticker}` payload with seq cutover."""
         with self._lock:
+            saved_gs = None
+            boot_tk = "SPX"
+            if isinstance(boot, dict):
+                raw_b_date = boot.get("session_date")
+                boot_tk = str(boot.get("ticker") or "SPX").strip().upper() or "SPX"
+                cur_gs_date = self.greek_surface.session_date_et(boot_tk)
+                if (
+                    isinstance(raw_b_date, str)
+                    and cur_gs_date is not None
+                    and cur_gs_date.isoformat() == raw_b_date.strip()
+                ):
+                    saved_gs = self.greek_surface._tickers.get(boot_tk)
+
             self.reset()
+            if saved_gs is not None:
+                self.greek_surface._tickers[boot_tk] = saved_gs
             if not isinstance(boot, dict):
                 return
 
-            boot_ticker = str(boot.get("ticker") or "SPX").strip().upper() or "SPX"
-            self.last_applied_seq = max(0, _nonneg_int_or_none(boot.get("last_seq")) or 0)
+            prev_defer = self._defer_greek_surface
+            self._defer_greek_surface = bool(defer_greek_surface or (saved_gs is not None))
+            try:
+                boot_ticker = str(boot.get("ticker") or "SPX").strip().upper() or "SPX"
+                self.last_applied_seq = max(0, _nonneg_int_or_none(boot.get("last_seq")) or 0)
 
-            boot_ts = _safe_parse_ts(boot.get("ts_utc"))
-            if boot_ts is not None:
-                self.clock.advance(boot_ts)
+                boot_ts = _safe_parse_ts(boot.get("ts_utc"))
+                if boot_ts is not None:
+                    self.clock.advance(boot_ts)
 
-            bars_by_ticker = self._parse_bootstrap_bars(boot.get("bars_1m"), boot_ticker)
-            for tk, bar_list in bars_by_ticker.items():
-                self.seed_bars_1m(tk, bar_list)
-            # Ensure boot_ts clock isn't behind bar_start if boot_ts was provided
-            if boot_ts is not None:
-                self.clock.advance(boot_ts)
+                bars_by_ticker = self._parse_bootstrap_bars(boot.get("bars_1m"), boot_ticker)
+                for tk, bar_list in bars_by_ticker.items():
+                    self.seed_bars_1m(tk, bar_list)
+                # Ensure boot_ts clock isn't behind bar_start if boot_ts was provided
+                if boot_ts is not None:
+                    self.clock.advance(boot_ts)
 
-            vwap_state = boot.get("vwap_state")
-            if isinstance(vwap_state, dict) or boot.get("spx_vwap_1m") or boot.get("flow_vwap_1m"):
-                self.vwap.hydrate(
-                    vwap_state if isinstance(vwap_state, dict) else {},
-                    boot.get("spx_vwap_1m") or [],
-                    boot.get("flow_vwap_1m") or [],
-                    ticker=boot_ticker,
-                )
+                vwap_state = boot.get("vwap_state")
+                if isinstance(vwap_state, dict) or boot.get("spx_vwap_1m") or boot.get("flow_vwap_1m"):
+                    self.vwap.hydrate(
+                        vwap_state if isinstance(vwap_state, dict) else {},
+                        boot.get("spx_vwap_1m") or [],
+                        boot.get("flow_vwap_1m") or [],
+                        ticker=boot_ticker,
+                    )
 
-            atm_iv_1m = boot.get("atm_iv_1m") or []
-            if isinstance(atm_iv_1m, list) and atm_iv_1m:
-                raw_bars_for_em = boot.get("bars_1m")
-                if isinstance(raw_bars_for_em, dict):
-                    raw_bars_for_em = raw_bars_for_em.get(boot_ticker, [])
-                self._get_em_tracker(boot_ticker).hydrate(
-                    atm_iv_1m,
-                    self._get_open_0930(boot_ticker),
-                    bars_1m=raw_bars_for_em if isinstance(raw_bars_for_em, list) else None,
-                )
-                last_iv = _finite_pos(
-                    atm_iv_1m[-1].get("value")
-                    if isinstance(atm_iv_1m[-1], dict)
-                    else None
-                )
-                if last_iv is not None:
-                    self._latest_atm_iv[boot_ticker] = last_iv
+                atm_iv_1m = boot.get("atm_iv_1m") or []
+                if isinstance(atm_iv_1m, list) and atm_iv_1m:
+                    raw_bars_for_em = boot.get("bars_1m")
+                    if isinstance(raw_bars_for_em, dict):
+                        raw_bars_for_em = raw_bars_for_em.get(boot_ticker, [])
+                    self._get_em_tracker(boot_ticker).hydrate(
+                        atm_iv_1m,
+                        self._get_open_0930(boot_ticker),
+                        bars_1m=raw_bars_for_em if isinstance(raw_bars_for_em, list) else None,
+                    )
+                    last_iv = _finite_pos(
+                        atm_iv_1m[-1].get("value")
+                        if isinstance(atm_iv_1m[-1], dict)
+                        else None
+                    )
+                    if last_iv is not None:
+                        self._latest_atm_iv[boot_ticker] = last_iv
 
-            fallback_ts = boot_ts or self.clock.now_utc() or datetime(1970, 1, 1, tzinfo=timezone.utc)
-            latest_chain = boot.get("latest_chain_snapshot")
-            if isinstance(latest_chain, dict) and latest_chain:
-                chain_ts = _extract_channel_ts("chain_snapshot", fallback_ts, latest_chain)
-                self._handle_chain(boot_ticker, latest_chain, chain_ts, update_em=False)
+                fallback_ts = boot_ts or self.clock.now_utc() or datetime(1970, 1, 1, tzinfo=timezone.utc)
+                latest_chain = boot.get("latest_chain_snapshot")
+                if isinstance(latest_chain, dict) and latest_chain:
+                    chain_ts = _extract_channel_ts("chain_snapshot", fallback_ts, latest_chain)
+                    self._handle_chain(boot_ticker, latest_chain, chain_ts, update_em=False)
 
-            latest_hm = boot.get("latest_heatmap")
-            if isinstance(latest_hm, dict) and latest_hm:
-                hm_ts = _extract_channel_ts("dealer_heatmap", fallback_ts, latest_hm)
-                self._handle_dealer_heatmap(boot_ticker, latest_hm, hm_ts)
+                latest_hm = boot.get("latest_heatmap")
+                if isinstance(latest_hm, dict) and latest_hm:
+                    hm_ts = _extract_channel_ts("dealer_heatmap", fallback_ts, latest_hm)
+                    self._handle_dealer_heatmap(boot_ticker, latest_hm, hm_ts)
 
-            gex_hist = boot.get("dealer_gex_history") or []
-            if isinstance(gex_hist, list):
-                for item in gex_hist:
-                    if not isinstance(item, dict):
-                        continue
-                    gex_ts = _extract_channel_ts("dealer_gex", fallback_ts, item)
-                    self._handle_dealer_gex(boot_ticker, item, gex_ts)
+                gex_hist = boot.get("dealer_gex_history") or []
+                if isinstance(gex_hist, list):
+                    for item in gex_hist:
+                        if not isinstance(item, dict):
+                            continue
+                        gex_ts = _extract_channel_ts("dealer_gex", fallback_ts, item)
+                        self._handle_dealer_gex(boot_ticker, item, gex_ts)
 
-            dp_map = boot.get("latest_darkpool_levels")
-            if isinstance(dp_map, dict) and dp_map:
-                self.darkpool.hydrate(dp_map)
+                dp_map = boot.get("latest_darkpool_levels")
+                if isinstance(dp_map, dict) and dp_map:
+                    self.darkpool.hydrate(dp_map)
 
-            norm_boot = self._normalize_flow_bootstrap(boot, boot_ticker)
-            self.flow_ladder.hydrate(norm_boot)
+                norm_boot = self._normalize_flow_bootstrap(boot, boot_ticker)
+                self.flow_ladder.hydrate(norm_boot)
 
-            active_ids = boot.get("active_aggregate_ids")
-            if isinstance(active_ids, dict):
-                self._flow_vwap_differ.hydrate(active_ids)
+                active_ids = boot.get("active_aggregate_ids")
+                if isinstance(active_ids, dict):
+                    self._flow_vwap_differ.hydrate(active_ids)
+                    self._greek_flow_differ.hydrate(active_ids)
+            finally:
+                self._defer_greek_surface = prev_defer
 
     @staticmethod
     def _parse_bootstrap_bars(
@@ -705,6 +741,7 @@ class CoreEngine:
         data = env.data if isinstance(env.data, dict) else {}
         if channel == "capabilities":
             self.spatial_field.on_capabilities(data)
+            self.greek_surface.on_capabilities(data)
             return []
 
         norm_ticker = env.ticker
@@ -810,6 +847,8 @@ class CoreEngine:
         self.bars.on_tick(norm_ticker, event_ts, price, 0, return_copy=False)
         self.vwap.on_index_tick(norm_ticker, event_ts, price)
         self.spatial_field.on_index_tick(norm_ticker, event_ts, price)
+        if norm_ticker == "SPX" and not self._defer_greek_surface:
+            self.greek_surface.on_spot_tick(norm_ticker, event_ts, price)
 
     def _apply_stock_trade_unlocked(
         self, norm_ticker: str, event_ts: datetime, price: float, size: int
@@ -898,14 +937,70 @@ class CoreEngine:
         if min_k is None or max_k is None or (min_k != max_k and not math.isclose(min_k, max_k, abs_tol=1e-6)):
             return
         premium = _finite_pos(data.get("premium_usd"))
-        if premium is None or premium < MIN_FLOW_VWAP_PREM_USD:
-            return
         contracts = _nonneg_int_or_none(data.get("contracts"))
         if contracts is None:
             return
 
         raw_agg = data.get("aggregate_id")
         agg_id = raw_agg.strip() if type(raw_agg) is str else str(raw_agg or "").strip()
+
+        # 1. Institutional 0DTE single-leg flow GEX delta for GreekSurfaceEngine (>=10 contracts or >=$25k)
+        if not self._defer_greek_surface and (
+            contracts >= 10 or (premium is not None and premium >= 25_000.0)
+        ):
+            if agg_id:
+                gs_dc, _ = self._greek_flow_differ.diff(
+                    agg_id, contracts, premium or 0.0, event_ts.timestamp()
+                )
+            else:
+                gs_dc = contracts
+            if gs_dc > 0:
+                side = data.get("side")
+                if side in ("at_bid", "below_bid", "below_mid", "bid", "sell"):
+                    dealer_sign = 1.0
+                elif side in ("at_ask", "above_ask", "above_mid", "ask", "buy"):
+                    dealer_sign = -1.0
+                else:
+                    s_low = str(side or "").strip().lower()
+                    dealer_sign = (
+                        1.0
+                        if s_low in ("at_bid", "below_bid", "below_mid", "bid", "sell")
+                        else (
+                            -1.0
+                            if s_low in ("at_ask", "above_ask", "above_mid", "ask", "buy")
+                            else 0.0
+                        )
+                    )
+                if dealer_sign != 0.0:
+                    sigma_f = self._latest_atm_iv.get("SPX") or DEFAULT_ATM_IV
+                    ctx = self._flow_bsm_ctx
+                    if ctx is not None and ctx[0] <= event_ts < ctx[1] and ctx[2] == sigma_f:
+                        tau_f = ctx[3]
+                    else:
+                        minute_ep = (int(event_ts.timestamp()) // 60) * 60
+                        min_start = datetime.fromtimestamp(minute_ep, tz=timezone.utc)
+                        min_end = min_start + timedelta(minutes=1)
+                        tau_f = tau_years_act365(_seconds_to_rth_close_at(event_ts))
+                        self._flow_bsm_ctx = (min_start, min_end, sigma_f, tau_f)
+                        self._flow_bsm_cache.clear()
+                        self._flow_gamma_cache.clear()
+
+                    g_key = (round(spot, 0), round(min_k, 1))
+                    gam_f = self._flow_gamma_cache.get(g_key)
+                    if gam_f is None:
+                        try:
+                            gam_f = bsm_greeks(spot, min_k, tau_f, sigma_f, "C")["gamma"]
+                        except ValueError:
+                            gam_f = 0.0
+                        self._flow_gamma_cache[g_key] = gam_f
+                    if gam_f > 0.0:
+                        self.greek_surface.on_0dte_flow_gex_delta(
+                            "SPX", event_ts, min_k, dealer_sign * float(gs_dc) * gam_f * spot * spot
+                        )
+
+        # 2. Whale Flow-VWAP filter (>= MIN_FLOW_VWAP_PREM_USD)
+        if premium is None or premium < MIN_FLOW_VWAP_PREM_USD:
+            return
         if agg_id:
             _, dp = self._flow_vwap_differ.diff(
                 agg_id, contracts, premium, event_ts.timestamp()
@@ -940,6 +1035,7 @@ class CoreEngine:
             tau = tau_years_act365(sec_left)
             self._flow_bsm_ctx = (min_start, min_end, sigma, tau)
             self._flow_bsm_cache.clear()
+            self._flow_gamma_cache.clear()
 
         key = (round(spot, 1), k_norm, norm_right)
         cached_bsm = self._flow_bsm_cache.get(key)
@@ -1047,6 +1143,7 @@ class CoreEngine:
 
         cells: list[DealerHeatmapCell] = []
         raw_cells = inner.get("cells")
+        is_full_matrix = False
         if isinstance(raw_cells, list) and raw_cells:
             for c in raw_cells:
                 if not isinstance(c, dict):
@@ -1071,6 +1168,7 @@ class CoreEngine:
             raw_strikes = inner.get("strikes_usd")
             raw_net = inner.get("net_usd")
             if isinstance(raw_strikes, list) and isinstance(raw_net, list) and exps:
+                is_full_matrix = True
                 is_2d_strikes = any(isinstance(row, list) for row in raw_strikes)
                 for exp_idx, exp_date in enumerate(exps):
                     if exp_idx >= len(raw_net):
@@ -1101,12 +1199,29 @@ class CoreEngine:
 
         if not cells:
             return None
+
+        source_at_utc: datetime | None = None
+        for cand in (
+            inner.get("source_at"),
+            data.get("source_at"),
+            inner.get("generated_at"),
+            data.get("generated_at"),
+        ):
+            if cand is not None:
+                try:
+                    source_at_utc = parse_utc_ts(cand)
+                    break
+                except ValueError:
+                    continue
+
         return DealerHeatmapSnapshot(
             ticker=norm_ticker,
             generated_at_utc=event_ts,
             spot_usd=spot,
             expirations=exps,
             cells=cells,
+            source_at_utc=source_at_utc,
+            is_full_matrix=is_full_matrix,
         )
 
     def _handle_dealer_heatmap(
@@ -1117,6 +1232,8 @@ class CoreEngine:
             return
         self.gex.on_dealer_heatmap(snap)
         self.spatial_field.on_dealer_heatmap(snap)
+        if norm_ticker == "SPX" and not self._defer_greek_surface:
+            self.greek_surface.on_heatmap_snapshot(snap, is_pro_plus=False)
 
     def _handle_dealer_heatmap_live_gex(
         self, norm_ticker: str, data: dict[str, Any], event_ts: datetime
@@ -1125,6 +1242,8 @@ class CoreEngine:
         if snap is None:
             return
         self.spatial_field.on_dealer_heatmap_live_gex(snap)
+        if norm_ticker == "SPX" and not self._defer_greek_surface:
+            self.greek_surface.on_heatmap_snapshot(snap, is_pro_plus=True)
 
     def _handle_chain(
         self,
@@ -1246,6 +1365,115 @@ class CoreEngine:
             atm_iv=atm_iv,
             synced=synced,
         )
+        if norm_ticker == "SPX" and is_0dte and not self._defer_greek_surface:
+            iv_buckets: dict[float, list[float]] = {}
+            for c in contracts:
+                if c.implied_vol is not None and 0.01 < c.implied_vol < 3.5:
+                    iv_buckets.setdefault(round(c.strike_usd, 4), []).append(c.implied_vol)
+            strike_ivs = {k: sum(vs) / len(vs) for k, vs in iv_buckets.items()}
+            eff_atm = (
+                atm_iv
+                if (atm_iv is not None and atm_iv > 0.0)
+                else (self._latest_atm_iv.get("SPX") or DEFAULT_ATM_IV)
+            )
+            eff_fwd = forward if (forward is not None and forward > 0.0) else spot
+            self.greek_surface.on_vol_update(
+                "SPX",
+                VolSurfaceInput(
+                    as_of_utc=event_ts,
+                    spot_usd=spot,
+                    forward_usd=eff_fwd,
+                    atm_iv=eff_atm,
+                    strike_ivs=strike_ivs,
+                    iv_source="chain_0dte" if (strike_ivs or atm_iv) else "fallback_const",
+                ),
+            )
+
+    def replay_greek_surface_catchup(
+        self, records: list[tuple[datetime, str, dict[str, Any]]]
+    ) -> None:
+        """Chronologically replay intraday chain/heatmap snapshots into SPX GreekSurfaceEngine only."""
+        if not records:
+            return
+        with self._lock:
+            existing_st = self.greek_surface._tickers.get("SPX")
+            if (
+                existing_st is not None
+                and len(existing_st.slots["0dte"].columns.frozen_columns) == 0
+                and len(existing_st.slots["next"].columns.frozen_columns) == 0
+            ):
+                # Cold start where bootstrap seeded only the latest single snapshot:
+                # reset SPX surface state so 09:30..now history replays cleanly in causal order.
+                self.greek_surface._tickers.pop("SPX", None)
+
+            bars_1m = self.bars.get_bars("SPX", 1)
+            bar_idx = 0
+            n_bars = len(bars_1m)
+            for ts_utc, channel, data in sorted(records, key=lambda r: r[0]):
+                while bar_idx < n_bars and bars_1m[bar_idx].bar_start_utc <= ts_utc:
+                    b = bars_1m[bar_idx]
+                    self.greek_surface.on_spot_tick("SPX", b.bar_start_utc, float(b.close))
+                    bar_idx += 1
+
+                if channel == "chain_snapshot":
+                    inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                    raw_cs = inner.get("contracts") or []
+                    spot = (
+                        _finite_pos(inner.get("underlying_price_usd"))
+                        or _finite_pos(inner.get("spot_usd"))
+                        or self._last_spot.get("SPX")
+                    )
+                    if spot and isinstance(raw_cs, list) and raw_cs:
+                        iv_b: dict[float, list[float]] = {}
+                        parsed_cs: list[OptionContract] = []
+                        for c in raw_cs:
+                            if not isinstance(c, dict):
+                                continue
+                            kv = _finite_pos(c.get("strike_usd"))
+                            ivv = _finite_float(c.get("implied_vol_pct") or c.get("implied_vol"))
+                            rv = str(c.get("right") or "").strip().upper()
+                            if kv and rv in ("C", "CALL", "P", "PUT"):
+                                norm_r = "C" if rv.startswith("C") else "P"
+                                if ivv and 0.01 < ivv < 3.5:
+                                    iv_b.setdefault(round(kv, 4), []).append(ivv)
+                                parsed_cs.append(
+                                    OptionContract(
+                                        contract_symbol="",
+                                        strike_usd=kv,
+                                        right=norm_r,
+                                        bid_usd=_finite_float(c.get("bid_usd")),
+                                        ask_usd=_finite_float(c.get("ask_usd")),
+                                        implied_vol=ivv,
+                                    )
+                                )
+                        exp_d = _parse_date(inner.get("expiration") or data.get("expiration"), ts_utc)
+                        if exp_d == ts_utc.astimezone(ET_ZONE).date() and parsed_cs:
+                            tau = tau_years_act365(_seconds_to_rth_close_at(ts_utc))
+                            cg = ChainGeneration("SPX", exp_d, ts_utc, spot, parsed_cs)
+                            fwd, a_iv, _ = estimate_forward_and_atm_iv(cg, tau)
+                            s_ivs = {k: sum(vs) / len(vs) for k, vs in iv_b.items()}
+                            self.greek_surface.on_vol_update(
+                                "SPX",
+                                VolSurfaceInput(
+                                    as_of_utc=ts_utc,
+                                    spot_usd=spot,
+                                    forward_usd=fwd if (fwd and fwd > 0) else spot,
+                                    atm_iv=a_iv if (a_iv and a_iv > 0) else DEFAULT_ATM_IV,
+                                    strike_ivs=s_ivs,
+                                    iv_source="chain_0dte",
+                                ),
+                            )
+                elif channel in ("dealer_heatmap_live_gex", "dealer_heatmap"):
+                    snap = self._parse_dealer_heatmap_snapshot("SPX", data, ts_utc)
+                    if snap is not None:
+                        self.greek_surface.on_heatmap_snapshot(
+                            snap, is_pro_plus=(channel == "dealer_heatmap_live_gex")
+                        )
+
+            while bar_idx < n_bars:
+                b = bars_1m[bar_idx]
+                self.greek_surface.on_spot_tick("SPX", b.bar_start_utc, float(b.close))
+                bar_idx += 1
 
     def get_spatial_field(self, ticker: str = "SPX") -> dict[str, Any]:
         """Return a thread-safe, JSON-ready spatial_field.v1 snapshot for ticker."""

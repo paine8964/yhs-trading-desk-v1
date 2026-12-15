@@ -171,6 +171,8 @@ class DealerHeatmapSnapshot:
     spot_usd: float
     expirations: list[date] = field(default_factory=list)
     cells: list[DealerHeatmapCell] = field(default_factory=list)
+    source_at_utc: datetime | None = None
+    is_full_matrix: bool = False
 
 
 @dataclass

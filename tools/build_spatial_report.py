@@ -716,7 +716,11 @@ def run_spatial_replay(
         con.execute("SET preserve_insertion_order=false")
 
         tickers = (norm_ticker, "SPY") if norm_ticker == "SPX" else (norm_ticker,)
-        engine = CoreEngine(spatial_track_mode=norm_mode, enable_flow_ladder=False)
+        engine = CoreEngine(
+            spatial_track_mode=norm_mode,
+            enable_flow_ladder=False,
+            enable_greek_surface=False,
+        )
         feed = ParquetReplayFeed(
             root,
             engine,

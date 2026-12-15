@@ -283,7 +283,13 @@ class RelayLiveFeed:
                     await asyncio.gather(boot_task, return_exceptions=True)
                 cutover_signals: list[SignalEvent] = []
                 if mode == "bootstrap" and isinstance(payload, dict):
-                    self.engine.hydrate_from_bootstrap(payload)
+                    self.engine.hydrate_from_bootstrap(
+                        payload, defer_greek_surface=True
+                    )
+                    await self._catchup_today_greek_surface(
+                        http_client,
+                        str(payload.get("session_date") or "").strip() or None,
+                    )
                 elif mode == "snapshots" and isinstance(payload, list):
                     ordered_snapshots = sorted(
                         (item for item in payload if isinstance(item, dict)),
@@ -400,6 +406,64 @@ class RelayLiveFeed:
                     if not stop_wait_task.done():
                         stop_wait_task.cancel()
                         await asyncio.gather(stop_wait_task, return_exceptions=True)
+
+    async def _catchup_today_greek_surface(
+        self, http_client: httpx.AsyncClient, session_date: str | None = None
+    ) -> None:
+        """Best-effort LAN JSONL catchup reconstructing full intraday SPX Gamma Surface (0 upstream quota)."""
+        date_q = f"?date={session_date}" if session_date else ""
+        records: list[tuple[datetime, str, dict[str, Any]]] = []
+
+        async def _pull(stream: str, channel: str) -> int:
+            try:
+                resp = await http_client.get(f"/today/{stream}{date_q}", timeout=5.0)
+            except Exception:
+                return 0
+            if resp.status_code != 200 or not resp.text:
+                return 0
+            added = 0
+            for line in resp.text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                tk = (
+                    str(obj.get("ticker") or (obj.get("data") or {}).get("ticker") or "")
+                    .strip()
+                    .upper()
+                )
+                if tk != "SPX":
+                    continue
+                inner = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+                raw_ts = (
+                    inner.get("generated_at")
+                    or inner.get("snapshot_at")
+                    or obj.get("_polled_at")
+                )
+                try:
+                    ts_utc = parse_utc_ts(raw_ts) if raw_ts is not None else None
+                except ValueError:
+                    ts_utc = None
+                if ts_utc is None:
+                    continue
+                records.append((ts_utc, channel, obj))
+                added += 1
+            return added
+
+        await _pull("rest_chain_snapshot", "chain_snapshot")
+        hm_count = await _pull(
+            "rest_dealer_heatmap_live_gex", "dealer_heatmap_live_gex"
+        )
+        if hm_count == 0:
+            await _pull("rest_dealer_heatmap", "dealer_heatmap")
+
+        if records:
+            self.engine.replay_greek_surface_catchup(records)
 
     async def run(
         self,
