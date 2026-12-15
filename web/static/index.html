@@ -143,6 +143,10 @@
 
     <div class="toolbar-group layer-strip-wrap">
       <div id="layer-toolbar" class="layer-toolbar"></div>
+      <div class="segmented compact" id="greek-slot-switch" title="严格隔离切换 0DTE 与次到期 (1DTE) 连续曲面图层">
+        <button type="button" class="seg-btn active" data-slot="0dte">0DTE</button>
+        <button type="button" class="seg-btn" data-slot="next" id="greek-slot-next-btn">次到期</button>
+      </div>
       <div class="ict-config-wrap">
         <button type="button" id="btn-ict-config" class="layer-chip ict-gear-btn" title="展开 ICT v19 子模块独立开关 (用于逐项单测)">⚙ ICT子项</button>
         <div id="ict-sublayer-popover" class="ict-popover hidden" role="dialog" aria-label="ICT v19 子模块开关">
@@ -211,8 +215,9 @@
     <!-- Column 2: Middle Strike Ladder -->
     <aside class="col-ladder panel" id="strike-ladder-panel"></aside>
 
-    <!-- Column 3: Right Event Log + Live Whale Flow Tape -->
+    <!-- Column 3: Right Risk HUD + Event Log + Live Whale Flow Tape -->
     <aside class="col-side">
+      <section class="panel side-gs-hud hidden" id="hedging-hud-panel"></section>
       <section class="panel side-events" id="event-log-panel"></section>
       <section class="panel side-tape" id="flow-tape-panel"></section>
     </aside>

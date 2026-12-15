@@ -131,6 +131,13 @@ def _parse_bool_flag(raw: Any) -> bool:
     raise ValueError(f"Invalid boolean flag: {raw!r}")
 
 
+def _parse_greek_slot(raw: Any) -> str:
+    val = str(raw or "0dte").strip().lower()
+    if val in ("0dte", "next"):
+        return val
+    raise ValueError(f"greek_slot must be '0dte' or 'next', got {raw!r}")
+
+
 @dataclass(eq=False)
 class _WsClient:
     websocket: WebSocket
@@ -139,6 +146,10 @@ class _WsClient:
     flow_win_min: int | None
     delta_win_min: int | None
     include_ict: bool = False
+    include_greek_surface: bool = False
+    greek_slot: str = "0dte"
+    last_greek_col_seq: int | None = None
+    last_greek_slot: str | None = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -416,6 +427,8 @@ class WarRoomController:
         flow_win_min: int | None = 10,
         delta_win_min: int | None = None,
         include_ict: bool = False,
+        include_greek_surface: bool = False,
+        greek_slot: str = "0dte",
     ) -> dict[str, Any]:
         state = self.engine.get_state(
             ticker=ticker,
@@ -423,8 +436,8 @@ class WarRoomController:
             flow_win_min=flow_win_min,
             delta_win_min=delta_win_min,
         )
+        norm_ticker = _normalize_ticker(ticker)
         if include_ict:
-            norm_ticker = _normalize_ticker(ticker)
             peer_syms = resolve_smt_peers(norm_ticker)
             with self.engine._lock:
                 bars_1m = self.engine.bars.get_bars(norm_ticker, 1)
@@ -439,6 +452,18 @@ class WarRoomController:
                 ticker=norm_ticker,
                 peer_bars_1m=peer_bars or None,
             )
+        if include_greek_surface:
+            with self.engine._lock:
+                if norm_ticker == "SPX":
+                    state["overlays"]["greek_surface"] = self.engine.greek_surface.get_realtime_overlay(
+                        "SPX", slot=greek_slot
+                    )
+                else:
+                    state["overlays"]["greek_surface"] = {
+                        "active": False,
+                        "ticker": norm_ticker,
+                        "slot": greek_slot,
+                    }
         state["playback"] = self.playback_status()
         state["quality"] = (
             self._quality_cache.get(self.session_date)
@@ -619,6 +644,38 @@ class WarRoomController:
             self._clients.discard(client)
             return False
 
+    def _prepare_client_state(
+        self, client: _WsClient, state: dict[str, Any]
+    ) -> dict[str, Any]:
+        if not client.include_greek_surface:
+            client.last_greek_col_seq = None
+            client.last_greek_slot = None
+            return state
+        overlays = state.get("overlays")
+        gs = overlays.get("greek_surface") if isinstance(overlays, dict) else None
+        if not isinstance(gs, dict) or not gs.get("active"):
+            client.last_greek_col_seq = None
+            client.last_greek_slot = None
+            return state
+        slot = gs.get("slot")
+        lfc = gs.get("latest_frozen_col")
+        col_seq = lfc.get("col_seq") if isinstance(lfc, dict) else None
+        if (
+            col_seq is not None
+            and client.last_greek_slot == slot
+            and client.last_greek_col_seq == col_seq
+        ):
+            new_gs = dict(gs)
+            new_gs["latest_frozen_col"] = None
+            new_overlays = dict(overlays)
+            new_overlays["greek_surface"] = new_gs
+            new_state = dict(state)
+            new_state["overlays"] = new_overlays
+            return new_state
+        client.last_greek_slot = slot
+        client.last_greek_col_seq = col_seq
+        return state
+
     async def send_state_to_client(self, client: _WsClient) -> bool:
         state = self.build_state(
             ticker=client.ticker,
@@ -626,8 +683,11 @@ class WarRoomController:
             flow_win_min=client.flow_win_min,
             delta_win_min=client.delta_win_min,
             include_ict=client.include_ict,
+            include_greek_surface=client.include_greek_surface,
+            greek_slot=client.greek_slot,
         )
-        return await self.send_json_to_client(client, {"type": "state", "payload": state})
+        client_state = self._prepare_client_state(client, state)
+        return await self.send_json_to_client(client, {"type": "state", "payload": client_state})
 
     async def _broadcast_json(self, payload: dict[str, Any]) -> None:
         clients = list(self._clients)
@@ -642,15 +702,24 @@ class WarRoomController:
         clients = list(self._clients)
         if not clients:
             return
-        cached_states: dict[tuple[str, int, int | None, int | None, bool], dict[str, Any]] = {}
+        cached_states: dict[tuple[str, int, int | None, int | None, bool, bool, str], dict[str, Any]] = {}
         tasks = []
         for client in clients:
-            key = (client.ticker, client.tf_min, client.flow_win_min, client.delta_win_min, client.include_ict)
+            key = (
+                client.ticker,
+                client.tf_min,
+                client.flow_win_min,
+                client.delta_win_min,
+                client.include_ict,
+                client.include_greek_surface,
+                client.greek_slot,
+            )
             state = cached_states.get(key)
             if state is None:
                 state = self.build_state(*key)
                 cached_states[key] = state
-            tasks.append(self.send_json_to_client(client, {"type": "state", "payload": state}))
+            client_state = self._prepare_client_state(client, state)
+            tasks.append(self.send_json_to_client(client, {"type": "state", "payload": client_state}))
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _broadcaster_loop(self) -> None:
@@ -780,10 +849,13 @@ def create_app(
         flow_win: str = Query("10"),
         delta_win: str = Query("session"),
         include_ict: bool = Query(False),
+        include_greek_surface: bool = Query(False),
+        greek_slot: str = Query("0dte"),
     ) -> dict[str, Any]:
         try:
             flow_win_min = _parse_flow_win(flow_win)
             delta_win_min = _parse_delta_win(delta_win)
+            valid_slot = _parse_greek_slot(greek_slot)
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -796,7 +868,25 @@ def create_app(
             flow_win_min=flow_win_min,
             delta_win_min=delta_win_min,
             include_ict=include_ict,
+            include_greek_surface=include_greek_surface,
+            greek_slot=valid_slot,
         )
+
+    @app.get("/api/greek-surface/matrix")
+    async def get_greek_surface_matrix(
+        ticker: str = Query("SPX"),
+        slot: str = Query("0dte"),
+    ) -> dict[str, Any]:
+        try:
+            valid_slot = _parse_greek_slot(slot)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        norm_tk = _normalize_ticker(ticker)
+        with controller.engine._lock:
+            return controller.engine.greek_surface.get_matrix_payload(norm_tk, slot=valid_slot)
 
     @app.post("/api/playback")
     async def post_playback(req: PlaybackRequest) -> dict[str, Any]:
@@ -810,11 +900,14 @@ def create_app(
         flow_win: str = "10",
         delta_win: str = "session",
         include_ict: bool = False,
+        include_greek_surface: bool = False,
+        greek_slot: str = "0dte",
     ) -> None:
         try:
             valid_tf = _parse_tf_min(tf_min)
             valid_flow = _parse_flow_win(flow_win)
             valid_delta = _parse_delta_win(delta_win)
+            valid_slot = _parse_greek_slot(greek_slot)
         except ValueError as exc:
             raise WebSocketException(
                 code=status.WS_1008_POLICY_VIOLATION,
@@ -829,6 +922,8 @@ def create_app(
             flow_win_min=valid_flow,
             delta_win_min=valid_delta,
             include_ict=bool(include_ict),
+            include_greek_surface=bool(include_greek_surface),
+            greek_slot=valid_slot,
         )
         controller.add_client(client)
         try:
@@ -875,17 +970,36 @@ def create_app(
                             next_ict = _parse_bool_flag(raw["include_ict"])
                         else:
                             next_ict = client.include_ict
+
+                        if "include_greek_surface" in raw and raw["include_greek_surface"] is not None:
+                            next_gs = _parse_bool_flag(raw["include_greek_surface"])
+                        else:
+                            next_gs = client.include_greek_surface
+
+                        if "greek_slot" in raw and raw["greek_slot"] is not None:
+                            next_gs_slot = _parse_greek_slot(raw["greek_slot"])
+                        else:
+                            next_gs_slot = client.greek_slot
                     except ValueError as exc:
                         await controller.send_json_to_client(
                             client, {"type": "error", "detail": str(exc)}
                         )
                         continue
 
+                    if (
+                        next_ticker != client.ticker
+                        or next_gs != client.include_greek_surface
+                        or next_gs_slot != client.greek_slot
+                    ):
+                        client.last_greek_col_seq = None
+                        client.last_greek_slot = None
                     client.ticker = next_ticker
                     client.tf_min = next_tf
                     client.flow_win_min = next_flow
                     client.delta_win_min = next_delta
                     client.include_ict = next_ict
+                    client.include_greek_surface = next_gs
+                    client.greek_slot = next_gs_slot
                     await controller.send_state_to_client(client)
                 elif msg_type == "ping":
                     await controller.send_json_to_client(client, {"type": "pong"})

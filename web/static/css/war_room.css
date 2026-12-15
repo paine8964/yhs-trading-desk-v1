@@ -1142,6 +1142,146 @@ body {
   cursor: pointer;
 }
 
+/* Layer 4: Dealer Net Hedging Flow & Dynamic Risk HUD */
+.side-gs-hud {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  border-color: rgba(34, 211, 238, 0.28);
+  background: linear-gradient(180deg, rgba(16, 24, 38, 0.96), rgba(13, 18, 28, 0.96));
+}
+.side-gs-hud.is-stale {
+  border-color: rgba(244, 63, 94, 0.55);
+}
+.gs-hud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.gs-hud-title {
+  font-weight: 700;
+  font-size: 11px;
+  color: var(--cyan);
+}
+.gs-hud-driver {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+.gs-hud-driver.gamma {
+  color: var(--sky);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+.gs-hud-driver.vanna {
+  color: #86efac;
+  border-color: rgba(74, 222, 128, 0.45);
+}
+.gs-hud-driver.charm {
+  color: #e9d5ff;
+  border-color: rgba(168, 85, 247, 0.45);
+}
+.gs-hud-stale {
+  font-size: 10px;
+  font-weight: 700;
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.18);
+  border: 1px solid rgba(244, 63, 94, 0.55);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.gs-hud-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.gs-hud-side {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.gs-hud-side.buy {
+  color: var(--emerald);
+}
+.gs-hud-side.sell {
+  color: var(--coral);
+}
+.gs-hud-bidir-track {
+  position: relative;
+  flex: 1;
+  height: 8px;
+  background: #0b0f17;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.gs-hud-bidir-mid {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-strong);
+  z-index: 2;
+}
+.gs-hud-bidir-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 0%;
+  transition: left 160ms ease, width 160ms ease;
+}
+.gs-hud-total {
+  min-width: 58px;
+  text-align: right;
+  font-size: 11px;
+}
+.gs-hud-splits {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-secondary);
+  background: rgba(11, 14, 20, 0.55);
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+.gs-hud-splits span {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.gs-hud-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.gs-tail-pill.ok {
+  color: var(--emerald);
+}
+.gs-tail-pill.warn {
+  color: var(--gold);
+}
+.gs-tail-pill.alert {
+  color: var(--coral);
+  font-weight: 700;
+}
+.gs-fresh-pill.stale {
+  color: var(--coral);
+  font-weight: 700;
+}
+
 @media (max-width: 1140px) {
   body {
     overflow: auto;

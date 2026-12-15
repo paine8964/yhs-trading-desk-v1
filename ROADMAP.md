@@ -88,9 +88,11 @@
   - `c71d814` 参数化 `C净/P净` 滚窗、累计 `NET ASK-BUY BIAS`、0DTE 行权价阶梯、`净Delta` 推力与鲸鱼流
   - `0965388` / `506ba1c` / `d5e303b` `DarkPoolLevelsEngine`、`PluginRegistry`、`CoreEngine`、`RelayLiveFeed`（`seq`+LRU 衔接）、`ParquetReplayFeed`（`2026-12-04` 25.6 万事件 `6.50s` 回放）与 AST 单向依赖守卫
   - `36463e6` / `d56ef34` / `1d18632` / `0b94e4d` / `2e853e1` / `a3d6a1d` (`v1.1` **空间势能场 v1** — Build `[x]` | Learn `[ ]`) 纯 stdlib 加权 PAVA 保凸 Breeden-Litzenberger RND 非对称概率锥、双轨量纲隔离 `HybridGexEngine`（Surface 重估 + O(1) `ws_flow` 流桶 + Orb 权威轨 + $\partial_t G$）、`SpatialFieldEngine` (`spatial_field.v1`)、Pro+ 双轨 `CoreEngine`/`Feeds` 路由与零 CDN 离线诊断报告 `tools/build_spatial_report.py`
+  - (`v2.1` **Greek 连续曲面与动态风险引擎** — Build `[x]` | Learn `[ ]`) 纯 stdlib Black-76 `GreekSurfaceEngine`（`erfc` 尾部精度、$\kappa=1.0$ 校准、0DTE `anchor_atm_iv` / 次到期 moneyness $O(\log M)$ 映射、`GammaColumnStore` 1m 冻结列与动态 `y_grid` 扩充）、中值滤波动态 `Vanna Flip` 与 IV 门控告警、做市商调仓合力 HUD（Gamma/Vanna/Charm 拆分）、尾盘 60m 移箱监控与 `-CEX` 估算层
 - **关联对话**:
   - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
   - [空间势能场 v1 架构设计与落地 (core v1.1)](conversation://bad94850-bf6c-454c-a7dc-c53ab4aef438)
+  - [Greek 连续曲面与动态风险引擎 v2.1 设计与落地](conversation://542eb34a-3f04-4cba-9360-863237460d76)
 - **30 秒原理图解**:
   - 严格遵守四层单向依赖 DAG：Layer 1 四个独立子域（`market_bars` / `options_math` / `flow_pulse` / `darkpool`）禁止相互 import，仅由 Layer 2 `CoreEngine` 统一编排、注入 `delta_lookup` / `spx_spy_ratio` / `darkpool_levels` 并在独立插件命名空间下输出状态快照。
   - 实盘 `RelayLiveFeed` 与历史 `ParquetReplayFeed` 共用完全一致的 `CoreEngine` 计算管线，所有指标均基于交易所事件时间（UTC -> ET）与 ACT/365 剩余时间计算。
@@ -102,6 +104,14 @@
                                                                                                     │
                                                                              CoreEngine (默认保留 M1 6 键) / tools/build_spatial_report.py
     ```
+  - **v2.1 Greek 连续曲面架构**:
+    ```text
+    Pro/Pro+ Heatmap + 0DTE Flow + VolSurface ──► GreekSurfaceEngine (Black-76 erfc + 1m GammaColumnStore 动态扩格)
+                                                        │
+                              ┌─────────────────────────┼─────────────────────────┐
+                              ▼                         ▼                         ▼
+                     Gamma 连续热力面          动态 Vanna Flip (中值滤波+IV门控)   调仓合力 HUD / 尾盘移箱 / -CEX
+    ```
 - **实践自检题（先思考，再展开参考答案核对，答懂后把上方 Learn 改为 `[x]`）**:
   1. 为什么 `SPX` 的合成 VWAP 和暗池水位都要从 `SPY` 通过 `EMA(SPX/SPY)` 映射，还要加 60 笔滑动中位数 `±0.5%` 过滤？
      - **参考答案**: 现金指数 `SPX` 本身没有股票成交量和暗池 print，只能借同标的 `SPY` 的 RTH 成交价量与暗池聚簇按实时基差投影；而 `2026-12-04` 实盘归档中 `SPY` 存在 `739.297`（`condition=124`）场外毛刺单，不加 RTH 窗与中位数带过滤会把整天 VWAP 拉偏。
@@ -111,6 +121,10 @@
      - **参考答案**: `2026-12-04` 与 `2026-12-07` 实盘归档证实 `dealer_heatmap` 是 `$10^9` 级别的 per-1%-move 美元 Gamma，而 `dealer_gex` 是 `$10^6–$10^7` 级别的 Orb 日内模型且同秒可与 Heatmap 符号相反；两者量纲与口径不同，隔离为双轨并在异号时显式输出 `model_divergence`，才能兼顾同量纲实时流修正与 60s 权威墙位跟踪。
   4. 为什么 `RndConeTracker` 在做 Breeden-Litzenberger 二阶差分前要加权 PAVA 保序投影，且在尾盘 $\tau < 5\text{ min}$ 显式回退 BSM？
      - **参考答案**: 实盘 0DTE 盘口买卖价差与跳价会破坏期权价格曲线的离散凸性，直接二阶差分极易产生负概率密度或分位数逆序；加权 PAVA 在 $O(N)$ 纯 stdlib 内强制离散斜率单调，保证严格非负密度与单调分位数，而尾盘 $\tau < 5\text{ min}$ 有效 OTM 行权价急剧萎缩，显式回退 BSM 可避免数值尖刺或崩溃。
+  5. 为什么 `GreekSurfaceEngine` 对 `0dte` 与 `next`（次到期）槽位采用不同的 IV 映射策略，并在现货大涨大跌时动态扩展 `y_grid`？
+     - **参考答案**: `0dte` 底仓以当日锚点 `anchor_atm_iv` 平移可保留盘中偏斜形态且避免近到期行权价剧烈漂移；`next` 槽位受跨日现货偏移影响更大，按 moneyness 映射可防止高/低行权价 IV 错配。当现货单边突破初始网格（如 >4%）时，动态扩展 `y_grid` 并对历史冻结列补零，可确保热力面与 Flip 求解不被边界截断。
+  6. 为什么 `v2.1` 只输出动态 `Vanna Flip` 参考线而不渲染全屏 2D VEX 热力面，且对 `on_spot_tick` 与 WS 推送做惰性/增量优化？
+     - **参考答案**: 全屏 VEX 热力面在盘中对 IV 噪声高度敏感且与 Gamma 热力面视觉重叠，仅计算净 VEX 变号点并配合中值滤波与 IV 门控可提供干净的波动率拐点信号；同时 `on_spot_tick` 跳过空槽位并逆序检索 `vol_history`，服务端按客户端 `last_greek_col_seq` 省略未变冻结列，避免万级回放 tick 卡顿与无效 WS 带宽浪费。
 
 ### `web` — 暗黑三栏 SPX 0DTE 作战室 (Phase 3)
 - **状态**: Build `[x]` | Learn `[ ]` | 宿主: `Mac 16G`
@@ -118,8 +132,10 @@
 - **已完成里程碑**:
   - `b77f0f6` / `acf5e23` FastAPI 服务端（`GET /api/sessions`、`/api/state`、`POST /api/playback`、`WS /ws/stream`、`GET /dev-map`），进程级单 DuckDB 连接共享与 `<= 4 Hz` 合并广播 + 即时 `STRUCTURAL_SHIFT`
   - `0f13b29` / `5fb5cd0` / `f1f4890` 零构建暗黑三栏终端（本地 vendored `lightweight-charts v5.3.0`、13 开关持久化 `LayerRegistry`、`ISeriesPrimitive` Canvas2D GEX/暗池/低干扰 `±1σ` 背景锥、左轴联合锁定 `C净/P净` 虚线、同步底部 `NET ASK-BUY BIAS` 副图、行权价阶梯与鲸鱼流）
+  - (`v2.1` **Greek 连续曲面前端图层与 HUD** — Build `[x]` | Learn `[ ]`) 新增 `Gamma曲面`、`Vanna Flip`、`尾盘CEX`（含静态 IV 徽章与 `right_bars` 自动避让）Canvas2D Primitives、`做市商调仓合力 HUD`（含带符号尾盘移箱与快照延迟告警）、`0DTE ↔ 次到期` 槽位切换及 `/api/greek-surface/matrix` + WS `col_seq` 增量去重
 - **关联对话**:
   - [Step 0 & Step 1 SPX 0DTE 作战室架构设计与落地](conversation://298ec489-71eb-41ce-a149-c25e6aa375e3)
+  - [Greek 连续曲面与动态风险引擎 v2.1 设计与落地](conversation://542eb34a-3f04-4cba-9360-863237460d76)
 - **30 秒原理图解**:
   - 后端 `WarRoomController` 用 250ms 合并推送把高倍回放（`60x`）压到 `<= 4 Hz` 防止浏览器掉帧，同时对 `STRUCTURAL_SHIFT` 事件立即直推；客户端切换周期/窗宽时直接发 WS `subscribe` 消息热切换，无需断连重连。
   - 前端零 Node/打包器依赖，每层图形独立为 `ISeriesPrimitive` 或 `LineSeries` 接入 `LayerRegistry`，K 线倒计时用服务端 `clock_epoch_ms` + `performance.now()` 相对增量推进，完全免疫 Mac 本地时钟偏差。

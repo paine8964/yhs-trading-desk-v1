@@ -16,8 +16,13 @@ import {
 import { StrikeLadderComponent } from "./components/strike_ladder.js";
 import { EventLogComponent } from "./components/event_log.js";
 import { FlowTapeComponent } from "./components/flow_tape.js";
+import { GammaSurfacePrimitive } from "./primitives/gamma_surface.js";
+import { VannaFlipLinePrimitive } from "./primitives/vanna_flip_line.js";
+import { CexOverlayPrimitive } from "./primitives/cex_overlay.js";
+import { HedgingHudComponent } from "./components/hedging_hud.js";
 
 const RIGHT_BAR_MODE_KEY = "yhs_war_room_right_bar_mode_v1";
+const GREEK_SLOT_KEY = "yhs_war_room_greek_slot_v1";
 
 const _etClockFmt = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
@@ -191,6 +196,8 @@ class WarRoomApp {
     this.flowWin = "10";
     this.deltaWin = "session";
     this.rightBarMode = this._loadRightBarMode();
+    this.greekSlot = this._loadGreekSlot();
+    this._greekMatrixLoadedKey = null;
     this.ictSubFlags = loadIctSubFlags();
 
     this.latestState = null;
@@ -248,6 +255,34 @@ class WarRoomApp {
     }
   }
 
+  _loadGreekSlot() {
+    try {
+      const saved = window.localStorage.getItem(GREEK_SLOT_KEY);
+      if (saved === "0dte" || saved === "next") return saved;
+    } catch (_err) {
+      // Ignore
+    }
+    return "0dte";
+  }
+
+  _saveGreekSlot(slot) {
+    try {
+      window.localStorage.setItem(GREEK_SLOT_KEY, slot);
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
+  _isGreekSurfaceNeeded() {
+    if (!this.layers || this.ticker !== "SPX") return false;
+    return (
+      this.layers.isEnabled("gamma_surface") ||
+      this.layers.isEnabled("vanna_flip") ||
+      this.layers.isEnabled("cex_overlay") ||
+      this.layers.isEnabled("hedging_hud")
+    );
+  }
+
   _cacheDom() {
     this.el = {
       tickerPills: document.getElementById("ticker-pills"),
@@ -271,6 +306,9 @@ class WarRoomApp {
       deltaWinSelect: document.getElementById("delta-win-select"),
       rightBarMode: document.getElementById("right-bar-mode"),
       layerToolbar: document.getElementById("layer-toolbar"),
+      greekSlotSwitch: document.getElementById("greek-slot-switch"),
+      greekSlotNextBtn: document.getElementById("greek-slot-next-btn"),
+      hedgingHudPanel: document.getElementById("hedging-hud-panel"),
       btnIctConfig: document.getElementById("btn-ict-config"),
       ictPopover: document.getElementById("ict-sublayer-popover"),
       ictSublayerList: document.getElementById("ict-sublayer-list"),
@@ -372,6 +410,9 @@ class WarRoomApp {
     this.gexPrimitive = new GexProfilePrimitive();
     this.dpPrimitive = new DarkPoolLevelsPrimitive();
     this.ictPrimitive = new IctSuitePrimitive();
+    this.gammaSurfacePrimitive = new GammaSurfacePrimitive();
+    this.vannaFlipPrimitive = new VannaFlipLinePrimitive();
+    this.cexOverlayPrimitive = new CexOverlayPrimitive();
 
     // Bottom synchronized NET ASK-BUY BIAS chart
     this.biasChart = L.createChart(this.el.biasChartContainer, {
@@ -466,6 +507,7 @@ class WarRoomApp {
       close: this.el.shiftBannerClose,
     });
     this.flowTape = new FlowTapeComponent(this.el.flowTapePanel);
+    this.hedgingHud = new HedgingHudComponent(this.el.hedgingHudPanel);
   }
 
   _initLayerRegistry() {
@@ -496,9 +538,46 @@ class WarRoomApp {
       title: "独立 ICT-AIO v19.1 模块 (FVG/CISD/AMT箱体/流动性/Sweep/SMT/Macro/PO3)，关闭时后端零计算",
     });
 
+    const onGreekToggle = () => {
+      this._applyLayerVisibility();
+      this._resubscribeStream();
+      if (this.layers.isEnabled("gamma_surface") || this.layers.isEnabled("vanna_flip")) {
+        this._fetchGreekMatrix(true);
+      }
+    };
+    this.layers.register("gamma_surface", {
+      label: "Gamma曲面",
+      group: "greek",
+      defaultOn: false,
+      onToggle: onGreekToggle,
+      title: "连续二维 Gamma 曲面热图底座 (电光蓝=正Gamma / 熔岩金=负Gamma，超时自动置灰)",
+    });
+    this.layers.register("vanna_flip", {
+      label: "Vanna Flip",
+      group: "greek",
+      defaultOn: false,
+      onToggle: onGreekToggle,
+      title: "基于 κ=1.0 情景剖面求根的动态净 VEX 变号参考线 + 25s 防抖 IV 门控穿越标记",
+    });
+    this.layers.register("cex_overlay", {
+      label: "尾盘CEX",
+      group: "greek",
+      defaultOn: false,
+      onToggle: onGreekToggle,
+      title: "尾盘 -CEX 对冲流向方向压力条 (静态 IV 估算值，默认日内关闭)",
+    });
+    this.layers.register("hedging_hud", {
+      label: "合力HUD",
+      group: "greek",
+      defaultOn: false,
+      onToggle: onGreekToggle,
+      title: "做市商调仓合力双向条 (Gamma/Vanna/Charm 分拆) + 0DTE 尾盘移箱灯 + 底仓鲜度监控",
+    });
+
     this.layers.renderToolbar(this.el.layerToolbar);
     this._renderIctSublayerMenu();
     this._syncRightBarModeUi();
+    this._syncGreekSlotUi();
     this._applyLayerVisibility();
   }
 
@@ -560,6 +639,28 @@ class WarRoomApp {
     } else if (!needIct && this.ictPrimitive.isAttached()) {
       this.candleSeries.detachPrimitive(this.ictPrimitive);
     }
+
+    const isSpx = this.ticker === "SPX";
+    const needGammaSurf = isSpx && this.layers.isEnabled("gamma_surface");
+    if (needGammaSurf && !this.gammaSurfacePrimitive.isAttached()) {
+      this.candleSeries.attachPrimitive(this.gammaSurfacePrimitive);
+    } else if (!needGammaSurf && this.gammaSurfacePrimitive.isAttached()) {
+      this.candleSeries.detachPrimitive(this.gammaSurfacePrimitive);
+    }
+
+    const needVannaFlip = isSpx && this.layers.isEnabled("vanna_flip");
+    if (needVannaFlip && !this.vannaFlipPrimitive.isAttached()) {
+      this.candleSeries.attachPrimitive(this.vannaFlipPrimitive);
+    } else if (!needVannaFlip && this.vannaFlipPrimitive.isAttached()) {
+      this.candleSeries.detachPrimitive(this.vannaFlipPrimitive);
+    }
+
+    const needCex = isSpx && this.layers.isEnabled("cex_overlay");
+    if (needCex && !this.cexOverlayPrimitive.isAttached()) {
+      this.candleSeries.attachPrimitive(this.cexOverlayPrimitive);
+    } else if (!needCex && this.cexOverlayPrimitive.isAttached()) {
+      this.candleSeries.detachPrimitive(this.cexOverlayPrimitive);
+    }
   }
 
   _applyLayerVisibility() {
@@ -584,6 +685,20 @@ class WarRoomApp {
     });
     if (this.el.btnIctConfig) {
       this.el.btnIctConfig.classList.toggle("on", this.layers.isEnabled("ict_suite"));
+    }
+
+    const isSpx = this.ticker === "SPX";
+    this.gammaSurfacePrimitive.setState({ visible: isSpx && this.layers.isEnabled("gamma_surface") });
+    this.vannaFlipPrimitive.setState({ visible: isSpx && this.layers.isEnabled("vanna_flip") });
+    this.cexOverlayPrimitive.setState({
+      visible: isSpx && this.layers.isEnabled("cex_overlay"),
+      rightBarsEnabled: this.layers.isEnabled("right_bars"),
+    });
+    if (this.hedgingHud) {
+      this.hedgingHud.setVisible(isSpx && this.layers.isEnabled("hedging_hud"));
+    }
+    if (this.el.greekSlotSwitch) {
+      this.el.greekSlotSwitch.classList.toggle("hidden", !this._isGreekSurfaceNeeded());
     }
 
     if (this.bandsVwap) {
@@ -701,6 +816,23 @@ class WarRoomApp {
       this.gexPrimitive.setState({ rightBarMode: this.rightBarMode });
     });
 
+    if (this.el.greekSlotSwitch) {
+      this.el.greekSlotSwitch.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("button[data-slot]");
+        if (!btn) return;
+        const slot = btn.dataset.slot;
+        if ((slot !== "0dte" && slot !== "next") || slot === this.greekSlot) return;
+        this.greekSlot = slot;
+        this._saveGreekSlot(slot);
+        this._syncGreekSlotUi();
+        this._greekMatrixLoadedKey = null;
+        this.gammaSurfacePrimitive.clear();
+        this.vannaFlipPrimitive.clear();
+        this._resubscribeStream();
+        this._fetchGreekMatrix(true);
+      });
+    }
+
     // Mode switcher (LIVE / REPLAY)
     this.el.modeSwitcher.addEventListener("click", (ev) => {
       const btn = ev.target.closest("button[data-mode]");
@@ -776,7 +908,49 @@ class WarRoomApp {
     }
 
     this.pendingFit = true;
+    this._greekMatrixLoadedKey = null;
+    this._applyLayerVisibility();
     this._resubscribeStream();
+    if (norm === "SPX") {
+      this._fetchGreekMatrix(true);
+    }
+  }
+
+  _syncGreekSlotUi(availSlots = null) {
+    if (!this.el.greekSlotSwitch) return;
+    for (const btn of this.el.greekSlotSwitch.querySelectorAll(".seg-btn")) {
+      btn.classList.toggle("active", btn.dataset.slot === this.greekSlot);
+    }
+    if (this.el.greekSlotNextBtn && availSlots) {
+      if (availSlots.next) {
+        const shortDate = String(availSlots.next).slice(5);
+        this.el.greekSlotNextBtn.textContent = `次到期(${shortDate})`;
+      } else {
+        this.el.greekSlotNextBtn.textContent = "次到期";
+      }
+    }
+  }
+
+  async _fetchGreekMatrix(force = false) {
+    if (!this._isGreekSurfaceNeeded()) return;
+    if (!this.layers.isEnabled("gamma_surface") && !this.layers.isEnabled("vanna_flip")) return;
+    const sessKey = `${this.ticker}:${this.greekSlot}:${this.latestState?.playback?.session_date || "live"}`;
+    if (!force && this._greekMatrixLoadedKey === sessKey) return;
+    try {
+      const params = new URLSearchParams({ ticker: this.ticker, slot: this.greekSlot });
+      const resp = await fetch(`/api/greek-surface/matrix?${params.toString()}`);
+      if (!resp.ok) return;
+      const mat = await resp.json();
+      if (mat.slot !== this.greekSlot) return;
+      this.gammaSurfacePrimitive.setBaseMatrix(mat);
+      this.vannaFlipPrimitive.setBaseSeries(mat.vanna_flip_series || []);
+      this._syncGreekSlotUi(mat.available_slots);
+      if (Array.isArray(mat.col_times_sec) && mat.col_times_sec.length > 0) {
+        this._greekMatrixLoadedKey = sessKey;
+      }
+    } catch (_err) {
+      // Non-fatal
+    }
   }
 
   async _bootstrap() {
@@ -858,6 +1032,8 @@ class WarRoomApp {
       flow_win: this.flowWin,
       delta_win: this.deltaWin,
       include_ict: this.layers.isEnabled("ict_suite") ? "true" : "false",
+      include_greek_surface: this._isGreekSurfaceNeeded() ? "true" : "false",
+      greek_slot: this.greekSlot,
     });
     try {
       const resp = await fetch(`/api/state?${params.toString()}`);
@@ -888,6 +1064,10 @@ class WarRoomApp {
         return;
       }
       await this._fetchStateSnapshot();
+      if (payload.session_date || payload.seek_et || payload.mode) {
+        this._greekMatrixLoadedKey = null;
+        await this._fetchGreekMatrix(true);
+      }
     } catch (err) {
       this._showError(`回放控制网络异常: ${err?.message || err}`);
     }
@@ -932,6 +1112,8 @@ class WarRoomApp {
       flow_win: this.flowWin,
       delta_win: this.deltaWin,
       include_ict: this.layers.isEnabled("ict_suite") ? "true" : "false",
+      include_greek_surface: this._isGreekSurfaceNeeded() ? "true" : "false",
+      greek_slot: this.greekSlot,
     });
     const url = `${proto}//${window.location.host}/ws/stream?${params.toString()}`;
     this._setWsStatus("connecting", "● 连接中");
@@ -985,6 +1167,8 @@ class WarRoomApp {
           flow_win: this.flowWin,
           delta_win: this.deltaWin,
           include_ict: this.layers.isEnabled("ict_suite"),
+          include_greek_surface: this._isGreekSurfaceNeeded(),
+          greek_slot: this.greekSlot,
         })
       );
     } else {
@@ -1054,6 +1238,26 @@ class WarRoomApp {
       subFlags: { ...this.ictSubFlags },
       rightBarsEnabled: this.layers.isEnabled("right_bars"),
     });
+
+    const gsOverlay = state.overlays?.greek_surface || null;
+    this.gammaSurfacePrimitive.setState({ barTimes: this.mainTimes, tfMin: this.tfMin });
+    this.vannaFlipPrimitive.setState({ barTimes: this.mainTimes, tfMin: this.tfMin });
+    if (gsOverlay && gsOverlay.slot === this.greekSlot) {
+      this._syncGreekSlotUi(gsOverlay.available_slots);
+      this.gammaSurfacePrimitive.applyDelta(gsOverlay);
+      this.vannaFlipPrimitive.applyDelta(gsOverlay);
+      this.cexOverlayPrimitive.applyDelta(gsOverlay);
+      if (this.hedgingHud) {
+        this.hedgingHud.update(gsOverlay);
+      }
+      if (
+        gsOverlay.active &&
+        !this._greekMatrixLoadedKey &&
+        (this.layers.isEnabled("gamma_surface") || this.layers.isEnabled("vanna_flip"))
+      ) {
+        this._fetchGreekMatrix(false);
+      }
+    }
 
     // 5. Bottom synchronized NET ASK-BUY BIAS pane
     this._updateBiasChart(state, cleanCandles);
