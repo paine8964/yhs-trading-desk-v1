@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+import math
+from datetime import datetime, time, timezone
 from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
 import httpx
 
-from collector.config import CollectorConfig, is_rth_et, today_et_str
+from collector.config import ET_TZ, CollectorConfig, is_rth_et, today_et_str
 from collector.storage import JsonlAppender
 from collector.yhs_rest import RestResult, YhsRestClient
 
@@ -31,8 +32,12 @@ CHANNEL_DISCOVER_COMMANDS: dict[str, str] = {
 }
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return _utc_now().isoformat(timespec="milliseconds")
 
 
 def _extract_payload(raw: dict[str, Any]) -> dict[str, Any]:
@@ -83,21 +88,33 @@ class ProPlusPoller:
         self._expiry_breakdown_probed: set[str] = set()
         self._initial_probe_done: asyncio.Event = asyncio.Event()
 
+        # Adaptive SPX GEX heatmap cadence state (reset on ET session rollover)
+        self._burst_wakeup_event: asyncio.Event = asyncio.Event()
+        self._gex_poll_in_flight: bool = False
+        self._last_gex_poll_utc: datetime | None = None
+        self._last_gex_poll_spot: float | None = None
+        self._burst_cycles_remaining: int = 0
+        self._daily_bursts_used: int = 0
+
     def _init_channel_status(self) -> dict[str, str]:
         mode = self._config.pro_plus_mode
         if mode == "false":
             return {ch: "disabled" for ch in PRO_PLUS_CHANNELS}
         if mode == "true":
-            return {ch: "active" for ch in PRO_PLUS_CHANNELS}
-        # mode == "auto": evaluate each channel independently against /v1/discover
-        return {
-            ch: (
-                "active"
-                if self._rest.is_capability_available(cmd)
-                else "tier_unavailable"
-            )
-            for ch, cmd in CHANNEL_DISCOVER_COMMANDS.items()
-        }
+            status = {ch: "active" for ch in PRO_PLUS_CHANNELS}
+        else:
+            # mode == "auto": evaluate each channel independently against /v1/discover
+            status = {
+                ch: (
+                    "active"
+                    if self._rest.is_capability_available(cmd)
+                    else "tier_unavailable"
+                )
+                for ch, cmd in CHANNEL_DISCOVER_COMMANDS.items()
+            }
+        if not self._config.pro_plus_heatmap_vex_enabled:
+            status["dealer_heatmap_live_vex"] = "disabled"
+        return status
 
     def close(self) -> None:
         for writer in (
@@ -119,7 +136,62 @@ class ProPlusPoller:
             self._gex_live_confirmed_0dte.clear()
             self._expiry_breakdown_probed.clear()
             self._initial_probe_done = asyncio.Event()
+            self._burst_wakeup_event.clear()
+            self._last_gex_poll_utc = None
+            self._last_gex_poll_spot = None
+            self._burst_cycles_remaining = 0
+            self._daily_bursts_used = 0
             old_event.set()
+
+    def _active_heatmap_gex_interval_sec(self, now_utc: datetime | None = None) -> int:
+        if self._burst_cycles_remaining > 0:
+            return self._config.pro_plus_heatmap_gex_burst_interval_sec
+        ts = now_utc or _utc_now()
+        et_t = ts.astimezone(ET_TZ).time()
+        if time(15, 0) <= et_t <= time(16, 0):
+            return min(
+                self._config.pro_plus_heatmap_gex_interval_sec,
+                self._config.pro_plus_heatmap_gex_tail_interval_sec,
+            )
+        return self._config.pro_plus_heatmap_gex_interval_sec
+
+    def on_spot_tick(
+        self, ticker: str, spot: float, now_utc: datetime | None = None
+    ) -> None:
+        """O(1) non-blocking spot observer waking GEX heatmap loop on >= trigger move."""
+        if ticker.strip().upper() != "SPX":
+            return
+        if not math.isfinite(spot) or spot <= 0.0:
+            return
+        if self._channel_status.get("dealer_heatmap_live_gex") != "active":
+            return
+        if self._gex_poll_in_flight:
+            return
+        if self._last_gex_poll_spot is None or self._last_gex_poll_utc is None:
+            return
+        if self._burst_cycles_remaining > 0 or self._burst_wakeup_event.is_set():
+            return
+        if self._daily_bursts_used >= self._config.pro_plus_heatmap_gex_daily_burst_cap:
+            return
+
+        ts = now_utc or _utc_now()
+        elapsed = (ts - self._last_gex_poll_utc).total_seconds()
+        if elapsed < self._config.pro_plus_heatmap_gex_burst_interval_sec:
+            return
+        if abs(spot - self._last_gex_poll_spot) < self._config.pro_plus_heatmap_gex_spot_trigger_pts:
+            return
+
+        self._daily_bursts_used += 1
+        self._burst_cycles_remaining = 2
+        self._burst_wakeup_event.set()
+        logger.info(
+            "Adaptive SPX GEX burst triggered (|%.2f - %.2f| >= %.1f, daily_bursts=%d/%d)",
+            spot,
+            self._last_gex_poll_spot,
+            self._config.pro_plus_heatmap_gex_spot_trigger_pts,
+            self._daily_bursts_used,
+            self._config.pro_plus_heatmap_gex_daily_burst_cap,
+        )
 
     def is_0dte_eligible_today(self, ticker: str, session_date: str) -> bool | None:
         """Pure lookup of whether ``ticker`` is eligible for 0DTE on ``session_date``."""
@@ -152,6 +224,8 @@ class ProPlusPoller:
                 for tk in self._config.pro_plus_tickers
             },
             "last_success_utc": dict(self._last_success_utc),
+            "active_heatmap_gex_interval_sec": self._active_heatmap_gex_interval_sec(),
+            "daily_bursts_used": self._daily_bursts_used,
         }
 
     def _check_quota_headroom(self, channel: str) -> bool:
@@ -243,19 +317,41 @@ class ProPlusPoller:
 
         session_date = today_et_str()
         self._maybe_rollover_session(session_date)
-        polled_at = _utc_now_iso()
+        now_dt = _utc_now()
+        polled_at = now_dt.isoformat(timespec="milliseconds")
         writer = (
             self._heatmap_gex_writer if metric == "gex" else self._heatmap_vex_writer
         )
+
+        if metric == "gex":
+            self._gex_poll_in_flight = True
+            self._burst_wakeup_event.clear()
+            if self._burst_cycles_remaining > 0:
+                self._burst_cycles_remaining -= 1
 
         try:
             if not self._check_quota_headroom(channel):
                 return
 
             for idx, ticker in enumerate(self._config.pro_plus_tickers):
+                tk = ticker.upper()
+                eligible = self.is_0dte_eligible_today(tk, session_date)
+                if eligible is False:
+                    continue
+
                 if idx > 0 and not self._check_quota_headroom(channel):
                     return
-                tk = ticker.upper()
+
+                if eligible is None and tk != "SPX":
+                    if tk not in self._expiry_breakdown_probed:
+                        self._expiry_breakdown_probed.add(tk)
+                        await self._probe_expiry_breakdown(tk)
+                        eligible = self.is_0dte_eligible_today(tk, session_date)
+                        if eligible is False:
+                            continue
+                        if not self._check_quota_headroom(channel):
+                            return
+
                 try:
                     res = await self._rest.get_dealer_heatmap_live(tk, metric=metric)
                 except httpx.HTTPStatusError as exc:
@@ -269,6 +365,9 @@ class ProPlusPoller:
                     logger.warning("%s failed for %s: %s", channel, tk, exc)
                     continue
 
+                if metric == "gex" and tk == "SPX" and res.status_code in (200, 304):
+                    self._last_gex_poll_utc = now_dt
+
                 if res.not_modified or not res.data:
                     if res.not_modified:
                         self._last_success_utc[channel] = polled_at
@@ -277,6 +376,14 @@ class ProPlusPoller:
 
                 payload = _extract_payload(res.data)
                 self._record_expirations_from_payload(tk, payload)
+                if metric == "gex" and tk == "SPX":
+                    raw_spot = payload.get("spot_usd")
+                    if (
+                        isinstance(raw_spot, (int, float))
+                        and math.isfinite(raw_spot)
+                        and raw_spot > 0
+                    ):
+                        self._last_gex_poll_spot = float(raw_spot)
 
                 record = {
                     "_polled_at": polled_at,
@@ -290,6 +397,7 @@ class ProPlusPoller:
                 self._last_success_utc[channel] = polled_at
         finally:
             if metric == "gex":
+                self._gex_poll_in_flight = False
                 self._initial_probe_done.set()
 
     async def poll_gex_live_once(self) -> None:
@@ -390,6 +498,56 @@ class ProPlusPoller:
                     t.cancel()
             await asyncio.gather(probe_task, stop_task, return_exceptions=True)
 
+    async def _sleep_or_wake(
+        self,
+        seconds: float,
+        stop_event: asyncio.Event,
+        wake_event: asyncio.Event | None = None,
+    ) -> bool:
+        if stop_event.is_set():
+            return True
+        if wake_event is None:
+            return await self._sleep_or_stop(seconds, stop_event)
+        if wake_event.is_set():
+            return False
+        stop_task = asyncio.create_task(stop_event.wait())
+        wake_task = asyncio.create_task(wake_event.wait())
+        try:
+            await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            return stop_event.is_set()
+        finally:
+            for t in (stop_task, wake_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+
+    async def _run_heatmap_gex_loop(self, stop_event: asyncio.Event) -> None:
+        channel = "dealer_heatmap_live_gex"
+        while not stop_event.is_set():
+            if self._channel_status[channel] in ("disabled", "tier_unavailable"):
+                break
+            if is_rth_et():
+                try:
+                    await self.poll_heatmap_live_once("gex")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Unhandled error in Pro+ %s poll cycle", channel)
+                if self._channel_status[channel] in ("disabled", "tier_unavailable"):
+                    break
+                sleep_sec = float(self._active_heatmap_gex_interval_sec())
+                if await self._sleep_or_wake(
+                    sleep_sec, stop_event, self._burst_wakeup_event
+                ):
+                    break
+            else:
+                if await self._sleep_or_stop(30.0, stop_event):
+                    break
+
     async def _run_rth_loop(
         self,
         stop_event: asyncio.Event,
@@ -454,12 +612,7 @@ class ProPlusPoller:
         if self._channel_status["dealer_heatmap_live_gex"] == "active":
             tasks.append(
                 asyncio.create_task(
-                    self._run_rth_loop(
-                        stop_event,
-                        "dealer_heatmap_live_gex",
-                        self._config.pro_plus_heatmap_gex_interval_sec,
-                        lambda: self.poll_heatmap_live_once("gex"),
-                    ),
+                    self._run_heatmap_gex_loop(stop_event),
                     name="poll-pro-plus-heatmap-gex",
                 )
             )

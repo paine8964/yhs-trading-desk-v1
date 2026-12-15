@@ -7,7 +7,7 @@ import json
 import logging
 import ssl
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import certifi
 import websockets
@@ -35,10 +35,12 @@ class DualWsRecorder:
         config: CollectorConfig,
         rest_client: YhsRestClient,
         relay: ThinRelayHub | None = None,
+        spot_callback: Callable[[str, float], None] | None = None,
     ) -> None:
         self._config = config
         self._rest = rest_client
         self._relay = relay
+        self._spot_callback = spot_callback
         self._index_writer = JsonlAppender(config.data_dir, "ws_index_price")
         self._trades_writer = JsonlAppender(config.data_dir, "ws_stock_trades")
         self._flow_writer = JsonlAppender(config.data_dir, "ws_flow")
@@ -253,6 +255,25 @@ class DualWsRecorder:
                 self._index_writer.append(record)
                 if self._relay is not None:
                     self._relay.publish("index_price", record, ticker=tk)
+                if self._spot_callback is not None and tk:
+                    raw_px = None
+                    for key in (
+                        "index_points",
+                        "price_usd",
+                        "price",
+                        "spot_usd",
+                        "value",
+                        "close",
+                    ):
+                        cand = record.get(key)
+                        if cand is not None and not isinstance(cand, bool):
+                            raw_px = cand
+                            break
+                    if isinstance(raw_px, (int, float)):
+                        try:
+                            self._spot_callback(tk, float(raw_px))
+                        except Exception:
+                            logger.debug("spot_callback error ignored", exc_info=True)
             else:
                 self._trades_writer.append(record)
                 if self._relay is not None:

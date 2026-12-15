@@ -63,6 +63,11 @@ def build_capabilities_snapshot(
             "today_0dte_eligible": {
                 tk: raw_0dte.get(tk) for tk in config.pro_plus_tickers
             },
+            "active_heatmap_gex_interval_sec": poller_status.get(
+                "active_heatmap_gex_interval_sec",
+                config.pro_plus_heatmap_gex_interval_sec,
+            ),
+            "daily_bursts_used": poller_status.get("daily_bursts_used", 0),
         },
         "ts_utc": datetime.now(timezone.utc)
         .isoformat(timespec="milliseconds")
@@ -280,7 +285,12 @@ async def _run_production(
         if relay is not None:
             tasks.append(asyncio.create_task(relay.run(stop_event), name="thin-relay"))
         if not rest_only:
-            recorder = DualWsRecorder(config, rest, relay=relay)
+            recorder = DualWsRecorder(
+                config,
+                rest,
+                relay=relay,
+                spot_callback=pro_plus_poller.on_spot_tick,
+            )
             tasks.append(asyncio.create_task(recorder.run(stop_event), name="ws-recorder"))
 
         try:

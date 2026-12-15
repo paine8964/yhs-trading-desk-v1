@@ -53,6 +53,16 @@ def _parse_int(raw: str | None, default: int, minimum: int = 1) -> int:
         return default
 
 
+def _parse_float(raw: str | None, default: float, minimum: float = 0.0) -> float:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+        return max(val, minimum)
+    except ValueError:
+        return default
+
+
 def _parse_bool(raw: str | None, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
@@ -111,7 +121,12 @@ class CollectorConfig:
     pro_plus_mode: str = "auto"
     pro_plus_tickers: tuple[str, ...] = DEFAULT_PRO_PLUS_TICKERS
     pro_plus_gex_live_interval_sec: int = 180
-    pro_plus_heatmap_gex_interval_sec: int = 900
+    pro_plus_heatmap_gex_interval_sec: int = 300
+    pro_plus_heatmap_gex_tail_interval_sec: int = 180
+    pro_plus_heatmap_gex_burst_interval_sec: int = 120
+    pro_plus_heatmap_gex_spot_trigger_pts: float = 8.0
+    pro_plus_heatmap_gex_daily_burst_cap: int = 15
+    pro_plus_heatmap_vex_enabled: bool = False
     pro_plus_heatmap_vex_interval_sec: int = 1800
     pro_plus_min_quota_reserve: int = 15000
     pro_plus_eod_history_1m_enabled: bool = True
@@ -298,7 +313,22 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
             os.getenv("PRO_PLUS_GEX_LIVE_INTERVAL_SEC"), 180, 10
         ),
         pro_plus_heatmap_gex_interval_sec=_parse_int(
-            os.getenv("PRO_PLUS_HEATMAP_GEX_INTERVAL_SEC"), 900, 60
+            os.getenv("PRO_PLUS_HEATMAP_GEX_INTERVAL_SEC"), 300, 60
+        ),
+        pro_plus_heatmap_gex_tail_interval_sec=_parse_int(
+            os.getenv("PRO_PLUS_HEATMAP_GEX_TAIL_INTERVAL_SEC"), 180, 30
+        ),
+        pro_plus_heatmap_gex_burst_interval_sec=_parse_int(
+            os.getenv("PRO_PLUS_HEATMAP_GEX_BURST_INTERVAL_SEC"), 120, 30
+        ),
+        pro_plus_heatmap_gex_spot_trigger_pts=_parse_float(
+            os.getenv("PRO_PLUS_HEATMAP_GEX_SPOT_TRIGGER_PTS"), 8.0, 0.5
+        ),
+        pro_plus_heatmap_gex_daily_burst_cap=_parse_int(
+            os.getenv("PRO_PLUS_HEATMAP_GEX_DAILY_BURST_CAP"), 15, 0
+        ),
+        pro_plus_heatmap_vex_enabled=_parse_bool(
+            os.getenv("PRO_PLUS_HEATMAP_VEX_ENABLED"), False
         ),
         pro_plus_heatmap_vex_interval_sec=_parse_int(
             os.getenv("PRO_PLUS_HEATMAP_VEX_INTERVAL_SEC"), 1800, 60

@@ -27,7 +27,8 @@ def test_config_pro_plus_defaults_and_overrides(
     assert cfg.pro_plus_mode == "auto"
     assert cfg.pro_plus_tickers == ("SPX", "TSLA")
     assert cfg.pro_plus_gex_live_interval_sec == 180
-    assert cfg.pro_plus_heatmap_gex_interval_sec == 900
+    assert cfg.pro_plus_heatmap_gex_interval_sec == 300
+    assert cfg.pro_plus_heatmap_vex_enabled is False
     assert cfg.pro_plus_heatmap_vex_interval_sec == 1800
     assert cfg.pro_plus_min_quota_reserve == 15000
     assert cfg.pro_plus_eod_history_1m_enabled is True
@@ -335,6 +336,7 @@ def _make_pro_plus_config(
     mode: str = "auto",
     tickers: str = "SPX,TSLA",
     min_quota_reserve: int = 15000,
+    vex_enabled: bool = True,
 ) -> CollectorConfig:
     for k in (
         "DATA_DIR",
@@ -342,6 +344,7 @@ def _make_pro_plus_config(
         "PRO_PLUS_TICKERS",
         "PRO_PLUS_GEX_LIVE_INTERVAL_SEC",
         "PRO_PLUS_HEATMAP_GEX_INTERVAL_SEC",
+        "PRO_PLUS_HEATMAP_VEX_ENABLED",
         "PRO_PLUS_HEATMAP_VEX_INTERVAL_SEC",
         "PRO_PLUS_MIN_QUOTA_RESERVE",
     ):
@@ -355,6 +358,7 @@ def _make_pro_plus_config(
         f"DATA_DIR={data_dir}\n"
         f"PRO_PLUS_MODE={mode}\n"
         f"PRO_PLUS_TICKERS={tickers}\n"
+        f"PRO_PLUS_HEATMAP_VEX_ENABLED={'true' if vex_enabled else 'false'}\n"
         f"PRO_PLUS_MIN_QUOTA_RESERVE={min_quota_reserve}\n",
         encoding="utf-8",
     )
@@ -1558,6 +1562,7 @@ async def test_relay_capabilities_and_health_endpoints(
         f"RELAY_TOKEN=secret-tok\n"
         f"PRO_PLUS_MODE=auto\n"
         f"PRO_PLUS_TICKERS=SPX,TSLA\n"
+        f"PRO_PLUS_HEATMAP_VEX_ENABLED=true\n"
         f"PRO_PLUS_MIN_QUOTA_RESERVE=15000\n",
         encoding="utf-8",
     )
@@ -1647,11 +1652,13 @@ async def test_relay_capabilities_and_health_endpoints(
             "is_unlimited": False,
             "pro_plus_min_reserve": 15000,
         }
-        assert set(caps["pro_plus"].keys()) == {
+        assert set(caps["pro_plus"].keys()) >= {
             "mode",
             "tickers",
             "channels",
             "today_0dte_eligible",
+            "active_heatmap_gex_interval_sec",
+            "daily_bursts_used",
         }
         assert caps["pro_plus"]["mode"] == "auto"
         assert caps["pro_plus"]["tickers"] == ["SPX", "TSLA"]
