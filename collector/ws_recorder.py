@@ -1,4 +1,4 @@
-"""Async dual WebSocket recorder for Nightwatch streams (index-price, stock-trades, flow)."""
+"""Async dual WebSocket recorder for Nightwatch streams (index-price, stock-trades, option-quotes, flow)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import certifi
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-from collector.config import CollectorConfig
+from collector.config import CollectorConfig, today_et_str
 from collector.storage import JsonlAppender
 from collector.yhs_rest import YhsRestClient
 
@@ -25,6 +25,38 @@ logger = logging.getLogger(__name__)
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def build_atm_spxw_symbols(
+    spot: float,
+    session_date: str,
+    count: int = 60,
+    step: float = 5.0,
+) -> list[str]:
+    """Build `count` nearest-ATM SPXW 0DTE OCC contract symbols (without `O:` prefix)."""
+    if count <= 0 or spot <= 0.0 or step <= 0.0:
+        return []
+    parts = session_date.strip().split("-")
+    if len(parts) != 3:
+        raise ValueError(f"Expected YYYY-MM-DD session_date, got {session_date!r}")
+    yymmdd = f"{parts[0][-2:]}{parts[1]}{parts[2]}"
+    atm = round(spot / step) * step
+
+    symbols: list[str] = []
+    ring = 0
+    while len(symbols) < count:
+        offsets = [0.0] if ring == 0 else [ring * step, -ring * step]
+        for offset in offsets:
+            strike = atm + offset
+            if strike <= 0:
+                continue
+            strike_code = f"{int(round(strike * 1000)):08d}"
+            for right in ("C", "P"):
+                symbols.append(f"SPXW{yymmdd}{right}{strike_code}")
+                if len(symbols) >= count:
+                    return symbols
+        ring += 1
+    return symbols
 
 
 class DualWsRecorder:
@@ -43,8 +75,13 @@ class DualWsRecorder:
         self._spot_callback = spot_callback
         self._index_writer = JsonlAppender(config.data_dir, "ws_index_price")
         self._trades_writer = JsonlAppender(config.data_dir, "ws_stock_trades")
+        self._option_quotes_writer = JsonlAppender(config.data_dir, "ws_option_quotes")
         self._flow_writer = JsonlAppender(config.data_dir, "ws_flow")
         self._token_lock = asyncio.Lock()
+        self._latest_spx_spot: float | None = None
+        self._active_option_contracts: list[str] = []
+        self._option_quotes_anchor_spot: float | None = None
+        self._option_quotes_session_date: str | None = None
 
     async def _get_fresh_stream_credentials(self) -> tuple[str, str, str]:
         """Fetch a fresh 10-min stream token using YHS_WS_API_KEY (0 quota units)."""
@@ -75,7 +112,12 @@ class DualWsRecorder:
             self._close_writers()
 
     def _close_writers(self) -> None:
-        for writer in (self._index_writer, self._trades_writer, self._flow_writer):
+        for writer in (
+            self._index_writer,
+            self._trades_writer,
+            self._option_quotes_writer,
+            self._flow_writer,
+        ):
             try:
                 writer.close()
             except Exception:
@@ -135,6 +177,10 @@ class DualWsRecorder:
                 "WS[%s] connected (subprotocol=%s)", stream_kind, ws.subprotocol
             )
             subscribed = False
+            if stream_kind == "market":
+                self._active_option_contracts = []
+                self._option_quotes_anchor_spot = None
+                self._option_quotes_session_date = None
 
             while not stop_event.is_set():
                 try:
@@ -182,7 +228,14 @@ class DualWsRecorder:
                     log_fn("WS[%s] control frame: %s", stream_kind, msg)
                     continue
 
-                self._handle_data_frame(stream_kind, msg)
+                spx_spot = self._handle_data_frame(stream_kind, msg)
+                if (
+                    stream_kind == "market"
+                    and subscribed
+                    and spx_spot is not None
+                    and self._config.option_quotes_enabled
+                ):
+                    await self._maybe_sync_option_quotes(ws, spx_spot)
 
     async def _send_subscriptions(self, ws: Any, stream_kind: str) -> None:
         if stream_kind == "market":
@@ -208,6 +261,8 @@ class DualWsRecorder:
                     "WS[market] subscribed stock-trades: %s",
                     list(self._config.stock_tickers),
                 )
+            if self._config.option_quotes_enabled and self._latest_spx_spot is not None:
+                await self._maybe_sync_option_quotes(ws, self._latest_spx_spot)
         else:
             payload: dict[str, Any] = {"type": "subscribe", "channel": "flow"}
             if self._config.flow_filter_tickers:
@@ -218,7 +273,70 @@ class DualWsRecorder:
                 sorted(self._config.flow_filter_tickers) or "ALL",
             )
 
-    def _handle_data_frame(self, stream_kind: str, msg: dict[str, Any]) -> None:
+    async def _maybe_sync_option_quotes(self, ws: Any, spx_spot: float) -> None:
+        """Subscribe or recenter nearest-ATM 0DTE SPXW option-quotes on the market WS."""
+        if not self._config.option_quotes_enabled or spx_spot <= 0.0:
+            return
+        session_date = today_et_str()
+        needs_sync = (
+            not self._active_option_contracts
+            or self._option_quotes_session_date != session_date
+            or self._option_quotes_anchor_spot is None
+            or abs(spx_spot - self._option_quotes_anchor_spot)
+            >= self._config.option_quotes_recenter_pts
+        )
+        if not needs_sync:
+            return
+
+        desired = build_atm_spxw_symbols(
+            spx_spot,
+            session_date,
+            count=self._config.option_quotes_atm_count,
+            step=self._config.option_quotes_strike_step,
+        )
+        if not desired:
+            return
+
+        current_set = set(self._active_option_contracts)
+        desired_set = set(desired)
+        to_unsub = [sym for sym in self._active_option_contracts if sym not in desired_set]
+        to_sub = [sym for sym in desired if sym not in current_set]
+
+        if to_unsub:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "unsubscribe",
+                        "channel": "option-quotes",
+                        "contracts": to_unsub,
+                    }
+                )
+            )
+        if to_sub:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "subscribe",
+                        "channel": "option-quotes",
+                        "contracts": to_sub,
+                    }
+                )
+            )
+
+        self._active_option_contracts = desired
+        self._option_quotes_anchor_spot = spx_spot
+        self._option_quotes_session_date = session_date
+        logger.info(
+            "WS[market] option-quotes synced (date=%s spot=%.2f active=%d +sub=%d -unsub=%d sample=%s)",
+            session_date,
+            spx_spot,
+            len(desired),
+            len(to_sub),
+            len(to_unsub),
+            desired[:2],
+        )
+
+    def _handle_data_frame(self, stream_kind: str, msg: dict[str, Any]) -> float | None:
         received_at = _utc_now_iso()
         channel = str(msg.get("channel", "")).lower()
 
@@ -243,41 +361,72 @@ class DualWsRecorder:
                             or ""
                         )
                         self._relay.publish("flow", record, ticker=tk)
-            return
+            return None
 
+        latest_spx_spot: float | None = None
         for item in items:
             record = dict(item)
             record["_received_at"] = received_at
             tk = str(record.get("ticker") or record.get("symbol") or "")
-            if channel == "index-price" or (
+            if channel in ("option-quotes", "option_quotes") or (
+                not channel
+                and (
+                    "contract_symbol" in record
+                    or (
+                        ("bid_price" in record or "ask_price" in record)
+                        and str(record.get("symbol") or record.get("contract") or "").startswith("SPXW")
+                    )
+                )
+            ):
+                self._option_quotes_writer.append(record)
+                if self._relay is not None:
+                    sym = str(
+                        record.get("contract_symbol")
+                        or record.get("symbol")
+                        or record.get("contract")
+                        or ""
+                    ).upper()
+                    opt_tk = str(
+                        record.get("ticker")
+                        or record.get("underlying_symbol")
+                        or record.get("underlying")
+                        or ("SPX" if sym.startswith("SPXW") else "")
+                    )
+                    self._relay.publish("option_quotes", record, ticker=opt_tk)
+            elif channel == "index-price" or (
                 not channel and record.get("ticker") in self._config.index_tickers
             ):
                 self._index_writer.append(record)
                 if self._relay is not None:
                     self._relay.publish("index_price", record, ticker=tk)
-                if self._spot_callback is not None and tk:
-                    raw_px = None
-                    for key in (
-                        "index_points",
-                        "price_usd",
-                        "price",
-                        "spot_usd",
-                        "value",
-                        "close",
-                    ):
-                        cand = record.get(key)
-                        if cand is not None and not isinstance(cand, bool):
-                            raw_px = cand
-                            break
-                    if isinstance(raw_px, (int, float)):
+                raw_px = None
+                for key in (
+                    "index_points",
+                    "price_usd",
+                    "price",
+                    "spot_usd",
+                    "value",
+                    "close",
+                ):
+                    cand = record.get(key)
+                    if cand is not None and not isinstance(cand, bool):
+                        raw_px = cand
+                        break
+                if isinstance(raw_px, (int, float)):
+                    px_f = float(raw_px)
+                    if tk.upper() == "SPX" and px_f > 0.0:
+                        self._latest_spx_spot = px_f
+                        latest_spx_spot = px_f
+                    if self._spot_callback is not None and tk:
                         try:
-                            self._spot_callback(tk, float(raw_px))
+                            self._spot_callback(tk, px_f)
                         except Exception:
                             logger.debug("spot_callback error ignored", exc_info=True)
             else:
                 self._trades_writer.append(record)
                 if self._relay is not None:
                     self._relay.publish("stock_trades", record, ticker=tk)
+        return latest_spx_spot
 
     def _normalize_flow_record(
         self, payload: dict[str, Any], received_at: str
@@ -310,5 +459,6 @@ class DualWsRecorder:
         return {
             "ws_index_price": self._index_writer.records_written,
             "ws_stock_trades": self._trades_writer.records_written,
+            "ws_option_quotes": self._option_quotes_writer.records_written,
             "ws_flow": self._flow_writer.records_written,
         }

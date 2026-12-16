@@ -131,6 +131,10 @@ class CollectorConfig:
     pro_plus_min_quota_reserve: int = 15000
     pro_plus_eod_history_1m_enabled: bool = True
     pro_plus_eod_history_1m_tickers: tuple[str, ...] = DEFAULT_PRO_PLUS_TICKERS
+    option_quotes_enabled: bool = True
+    option_quotes_atm_count: int = 60
+    option_quotes_recenter_pts: float = 25.0
+    option_quotes_strike_step: float = 5.0
 
     @property
     def all_tickers(self) -> tuple[str, ...]:
@@ -341,6 +345,16 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         ),
         pro_plus_eod_history_1m_tickers=_parse_ticker_list(
             os.getenv("PRO_PLUS_EOD_HISTORY_1M_TICKERS"), DEFAULT_PRO_PLUS_TICKERS
+        ),
+        option_quotes_enabled=_parse_bool(os.getenv("OPTION_QUOTES_ENABLED"), True),
+        option_quotes_atm_count=_parse_int(
+            os.getenv("OPTION_QUOTES_ATM_COUNT"), 60, 2
+        ),
+        option_quotes_recenter_pts=_parse_float(
+            os.getenv("OPTION_QUOTES_RECENTER_PTS"), 25.0, 5.0
+        ),
+        option_quotes_strike_step=_parse_float(
+            os.getenv("OPTION_QUOTES_STRIKE_STEP"), 5.0, 0.5
         ),
     )
 

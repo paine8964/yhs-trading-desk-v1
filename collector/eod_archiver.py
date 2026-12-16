@@ -603,7 +603,7 @@ class EodArchiver:
 
         # Composite lexicographical sort: (ticker, expiration, strike, right, ts)
         sort_tiers = (
-            ("ticker", "underlying_symbol", "underlying", "symbol"),
+            ("ticker", "underlying_symbol", "underlying", "contract_symbol", "symbol"),
             ("expiration", "expiry"),
             ("strike_milli", "strike"),
             ("option_right", "option_type", "contract_type", "put_call", "right"),

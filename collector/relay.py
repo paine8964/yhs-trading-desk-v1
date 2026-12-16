@@ -53,6 +53,7 @@ ALLOWED_TODAY_STREAMS = frozenset(
     {
         "ws_index_price",
         "ws_stock_trades",
+        "ws_option_quotes",
         "ws_flow",
         "rest_dealer_gex",
         "rest_dealer_heatmap",
