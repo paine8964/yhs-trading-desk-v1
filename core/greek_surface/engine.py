@@ -71,6 +71,7 @@ class _TickerSurfaceState:
         }
         self.tail_monitor = TailGammaShiftMonitor()
         self.latest_vol: VolSurfaceInput | None = None
+        self.prev_real_vol: VolSurfaceInput | None = None
         self.vol_history: deque[VolSurfaceInput] = deque(maxlen=720)
         self.last_spot: float | None = None
         self.last_ts: datetime | None = None
@@ -118,6 +119,7 @@ class GreekSurfaceEngine:
             st.slots = {s: _SlotRuntime(self.config) for s in _VALID_SLOTS}
             st.tail_monitor.reset()
             st.latest_vol = None
+            st.prev_real_vol = None
             st.vol_history.clear()
             st.alerts.clear()
         return et_date
@@ -181,6 +183,8 @@ class GreekSurfaceEngine:
         self._maybe_rollover(st, vol.as_of_utc)
         if st.latest_vol is not None and vol.as_of_utc <= st.latest_vol.as_of_utc:
             return
+        if st.latest_vol is not None:
+            st.prev_real_vol = st.latest_vol
         st.latest_vol = vol
         if st.last_ts is None or vol.as_of_utc >= st.last_ts:
             st.last_spot = vol.spot_usd
@@ -567,6 +571,40 @@ class GreekSurfaceEngine:
             )
             prev_vol = self._prior_vol(st, now_utc, self.config.hedge_window_min) or vol_now
             tau_prev = expiry_tau_years(book.expiration, prev_vol.as_of_utc)
+
+            # [Change 2026-12-16 | Scheme A: 5m-scaled IV rate fallback between ~15m chain_snapshot polls]
+            # Reason:
+            #   Upstream SPX chain_snapshot refreshes every ~15m (median ~904s) while HUD window is 5m.
+            #   During the ~10m between refreshes, on_spot_tick copies the same atm_iv into vol_history,
+            #   so (vol_now.atm_iv - prev_vol.atm_iv) == 0 and vanna_flow_usd stayed 0 for ~2/3 of the day.
+            # Math:
+            #   If the 5m window has a real IV change, use it directly ("window"). Otherwise, when we have
+            #   two distinct real chain_snapshot updates (sigma_{k-1} at t_{k-1}, sigma_k at t_k) and the
+            #   latest snapshot is <= 30m old, scale the real snapshot IV rate to the HUD window:
+            #     d_sigma_window = (sigma_k - sigma_{k-1}) * min(dt_snap, window_sec) / dt_snap
+            #   Capping the numerator by dt_snap prevents upscaling if two snapshots ever arrive < window_sec apart.
+            raw_window_d_sigma = vol_now.atm_iv - prev_vol.atm_iv
+            d_sigma_override: float | None = None
+            vanna_iv_mode = "flat"
+            if abs(raw_window_d_sigma) > 1e-9:
+                vanna_iv_mode = "window"
+            elif st.latest_vol is not None and st.prev_real_vol is not None:
+                snap_age_sec = (now_utc - st.latest_vol.as_of_utc).total_seconds()
+                dt_snap_sec = (
+                    st.latest_vol.as_of_utc - st.prev_real_vol.as_of_utc
+                ).total_seconds()
+                snap_d_sigma = st.latest_vol.atm_iv - st.prev_real_vol.atm_iv
+                if (
+                    0.0 <= snap_age_sec <= 1800.0
+                    and dt_snap_sec >= 60.0
+                    and abs(snap_d_sigma) > 1e-9
+                ):
+                    window_sec = max(60.0, float(self.config.hedge_window_min) * 60.0)
+                    d_sigma_override = snap_d_sigma * (
+                        min(dt_snap_sec, window_sec) / dt_snap_sec
+                    )
+                    vanna_iv_mode = "scaled_snapshot"
+
             hedge = compute_net_hedge_flow(
                 strikes,
                 vol_now=vol_now,
@@ -576,9 +614,11 @@ class GreekSurfaceEngine:
                 window_min=self.config.hedge_window_min,
                 moneyness_window=self.config.hedge_moneyness_window,
                 is_stale=freshness.is_stale,
+                d_sigma_override=d_sigma_override,
             )
         else:
             cex_slice = None
+            vanna_iv_mode = "flat"
             hedge = HedgeFlowReading(
                 window_min=self.config.hedge_window_min,
                 net_hedge_flow_usd=0.0,
@@ -592,6 +632,7 @@ class GreekSurfaceEngine:
 
         hud_dict = asdict(hedge)
         hud_dict["iv_source"] = iv_source
+        hud_dict["vanna_iv_mode"] = vanna_iv_mode
 
         latest_frozen_payload = (
             None

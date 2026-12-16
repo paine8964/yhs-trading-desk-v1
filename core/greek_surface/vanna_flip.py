@@ -10,19 +10,56 @@ from core.greek_surface.black76 import b76_gamma_vanna_charm, effective_tau_year
 from core.greek_surface.contracts import StrikePosition
 
 
-class RollingMedianTracker:
-    """Small rolling median smoother (3-5 snapshots) suppressing single-frame root spikes."""
+# Anchor-spot standardized moneyness cutoff for scenario-profile root finding.
+# [Change 2026-12-16 | Module-local guard in vanna_flip.py only]
+# Reason:
+#   For 0DTE options, upstream heatmap strikes extend far beyond chain_snapshot IV coverage
+#   (e.g. +-10% vs +-3.5%). Clamped wing IVs underestimate deep-OTM tail vol, so Black-76
+#   Gamma = phi(d1) / (F * sigma * sqrt(tau)) decays exponentially as exp(-0.5 * d1^2).
+#   Inverting net_contracts N_K = GEX_K / (Gamma_K * F^2) at |d1| ~ 5..6 inflates tiny
+#   residual GEX ($0.1M~$1.5M) into 1e8~2e9 phantom contracts. When scenario y approaches
+#   the y_grid edge toward those strikes, |d1(y)| shrinks and P_VEX(y) spikes to $10B~$240B,
+#   raising amp_floor = 0.05 * global_max to $1B~$12B and wiping out true near-spot roots.
+# Math:
+#   d1(F_spot, K) = [ln(F_spot / K) + 0.5 * sigma_K^2 * tau_eff] / (sigma_K * sqrt(tau_eff)).
+#   At |d1| = 3.5, phi(3.5) / phi(0) = exp(-3.5^2 / 2) ~= 2.19e-3 (0.22% of ATM Gamma),
+#   which bounds inversion amplification <= ~450x while keeping all physically meaningful
+#   near-money strikes (and preserving exact independence from positions.py / gamma_surface.py).
+_MAX_ANCHOR_ABS_D1: float = 3.5
 
-    def __init__(self, window: int = 5) -> None:
+
+class RollingMedianTracker:
+    """Small rolling median smoother (3-5 snapshots) suppressing single-frame root spikes.
+
+    [Change 2026-12-16 | Stale-value invalidation]
+    Reason:
+      Previously push(None) never modified _buf and kept returning median(_buf) indefinitely,
+      freezing a single early-session value as a flat horizontal line all day whenever
+      compute_scenario_flips returned None on subsequent frames.
+    Behavior:
+      After `max_stale_none` consecutive invalid/None pushes (default 5), clears `_buf` and
+      returns None so stale roots cannot silently lock the trajectory.
+    """
+
+    def __init__(self, window: int = 5, max_stale_none: int = 5) -> None:
         self._window = max(1, int(window))
+        self._max_stale_none = max(1, int(max_stale_none))
         self._buf: deque[float] = deque(maxlen=self._window)
+        self._consecutive_none: int = 0
 
     def reset(self) -> None:
         self._buf.clear()
+        self._consecutive_none = 0
 
     def push(self, val: float | None) -> float | None:
         if val is not None and math.isfinite(val) and val > 0.0:
+            self._consecutive_none = 0
             self._buf.append(float(val))
+        else:
+            self._consecutive_none += 1
+            if self._consecutive_none >= self._max_stale_none:
+                self._buf.clear()
+                return None
         if not self._buf:
             return None
         return round(float(median(self._buf)), 2)
@@ -101,6 +138,8 @@ def compute_scenario_flips(
     tau_eff = effective_tau_years(tau_years)
     sqrt_tau = math.sqrt(tau_eff)
     inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+    f_spot = max(1e-6, spot_usd + basis_f_minus_s)
+    log_f_spot = math.log(f_spot)
     active: list[tuple[float, float, float, float, float, float]] = []
     for pos in strikes.values():
         if (
@@ -111,11 +150,18 @@ def compute_scenario_flips(
             continue
         sig = max(1e-4, pos.sigma)
         vst = sig * sqrt_tau
+        log_k = math.log(pos.strike_usd)
+        half_var = 0.5 * sig * sig * tau_eff
+        # Filter out deep-OTM strikes whose anchor |d1| > _MAX_ANCHOR_ABS_D1 (3.5 sigma)
+        # to prevent exponentially inflated inverted net_contracts from blowing up P_VEX(y)
+        # near y_grid edges. See _MAX_ANCHOR_ABS_D1 note above.
+        if abs((log_f_spot - log_k + half_var) / vst) > _MAX_ANCHOR_ABS_D1:
+            continue
         active.append(
             (
-                math.log(pos.strike_usd),
+                log_k,
                 pos.net_contracts,
-                0.5 * sig * sig * tau_eff,
+                half_var,
                 1.0 / vst,
                 vst,
                 1.0 / sig,

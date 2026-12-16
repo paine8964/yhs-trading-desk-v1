@@ -63,6 +63,48 @@ def test_vanna_flip_non_degenerate_when_gex_same_sign_around_spot() -> None:
     assert out == pytest.approx(7032.0)
 
 
+def test_vanna_flip_ignores_deep_otm_phantom_contracts_above_d1_cutoff() -> None:
+    """Deep-OTM strikes (|d1| > 3.5) with blown-up inverted net_contracts must not drown near-spot roots."""
+    from core.greek_surface.vanna_flip import compute_scenario_flips
+
+    tau = 135.0 / ACT365_MINUTES
+    spot = 6960.0
+    strikes = {
+        6940.0: _build_strike_pos(6940.0, +1500.0, spot, tau, sigma=0.24),
+        6960.0: _build_strike_pos(6960.0, +2000.0, spot, tau, sigma=0.24),
+        6980.0: _build_strike_pos(6980.0, +1800.0, spot, tau, sigma=0.24),
+        # Deep-OTM phantom contract (+7% OTM, |d1| > 6 at sigma=0.70, tau=135m)
+        7450.0: StrikePosition(
+            strike_usd=7450.0,
+            gex_1pct_usd=1_000_000.0,
+            sigma=0.70,
+            net_contracts=1.5e8,
+        ),
+    }
+    y_grid = build_price_grid(spot, span_pct=0.04)
+
+    vf, _ = compute_scenario_flips(
+        strikes, y_grid, spot_usd=spot, basis_f_minus_s=0.0, tau_years=tau
+    )
+    assert vf is not None
+    assert 6945.0 <= vf <= 6985.0
+
+
+def test_rolling_median_tracker_invalidates_after_consecutive_none() -> None:
+    """Consecutive None pushes must expire stale buffered values instead of freezing all day."""
+    from core.greek_surface.vanna_flip import RollingMedianTracker
+
+    med = RollingMedianTracker(window=5, max_stale_none=3)
+    assert med.push(7100.0) == pytest.approx(7100.0)
+    # Transient 1-2 None frames keep previous median
+    assert med.push(None) == pytest.approx(7100.0)
+    assert med.push(None) == pytest.approx(7100.0)
+    # 3rd consecutive None clears stale buffer
+    assert med.push(None) is None
+    # Subsequent valid value resumes cleanly without old 7100.0 residue
+    assert med.push(6955.0) == pytest.approx(6955.0)
+
+
 def test_vanna_flip_empirical_2026_12_14_archive_consistency() -> None:
     g_path = Path("data_lake/archive/rest_dealer_heatmap_live_gex/session_date=2026-12-14/part-0.parquet")
     v_path = Path("data_lake/archive/rest_dealer_heatmap_live_vex/session_date=2026-12-14/part-0.parquet")
@@ -215,4 +257,76 @@ def test_net_hedge_flow_three_regimes_signs_and_residual() -> None:
     assert r3.net_hedge_flow_usd < 0.0
     assert r3.net_hedge_flow_usd == pytest.approx(
         r3.gamma_flow_usd + r3.vanna_flow_usd + r3.charm_flow_usd + r3.cross_residual_usd
+    )
+
+
+def test_hud_vanna_flow_uses_scaled_snapshot_rate_between_15m_iv_polls() -> None:
+    """Between 15m chain_snapshot updates, HUD scales last real IV rate to 5m instead of dropping to 0."""
+    from datetime import date, timedelta
+    from core.engine.schemas import DealerHeatmapCell, DealerHeatmapSnapshot
+    from core.greek_surface.engine import GreekSurfaceEngine
+
+    eng = GreekSurfaceEngine()
+    t0 = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(minutes=15)
+    t_mid = t1 + timedelta(minutes=8)  # > 5m after t1 -> raw 5m window d_sigma == 0
+
+    eng.on_vol_update("SPX", VolSurfaceInput(t0, 7000.0, 7000.0, 0.20, {6950.0: 0.20}, "chain_0dte"))
+    snap = DealerHeatmapSnapshot(
+        ticker="SPX",
+        generated_at_utc=t0,
+        spot_usd=7000.0,
+        expirations=(date(2026, 12, 16),),
+        cells=(DealerHeatmapCell(strike_usd=6950.0, expiration=date(2026, 12, 16), net_dealer_gex_usd=50_000_000.0),),
+        source_at_utc=t0,
+        is_full_matrix=True,
+    )
+    eng.on_heatmap_snapshot(snap, is_pro_plus=True)
+    eng.on_vol_update("SPX", VolSurfaceInput(t1, 7000.0, 7000.0, 0.23, {6950.0: 0.23}, "chain_0dte"))
+    # Advance ticks past 5m window so vol_history has flat 0.23 entries from t1+1m..t_mid
+    for m in range(1, 9):
+        eng.on_spot_tick("SPX", t1 + timedelta(minutes=m), 7000.0)
+
+    ov = eng.get_realtime_overlay("SPX", slot="0dte")
+    hud = ov["hedging_hud"]
+    assert hud["vanna_iv_mode"] == "scaled_snapshot"
+    assert hud["vanna_flow_usd"] > 0.0  # K=6950 < F, +N_K, +d_sigma -> VEX < 0 -> passive buy > 0
+    assert hud["net_hedge_flow_usd"] == pytest.approx(
+        hud["gamma_flow_usd"] + hud["vanna_flow_usd"] + hud["charm_flow_usd"] + hud["cross_residual_usd"],
+        abs=0.05,
+    )
+
+
+def test_hud_filters_final_14m_tau_mismatch_phantom_strikes() -> None:
+    """Reproduces 15:56 ET (tau=3.86m) blowup: K=7090 inverted at 3.86m must not explode at 14m floor."""
+    from core.greek_surface.charm_and_flow import compute_net_hedge_flow
+
+    t0 = datetime(2026, 12, 11, 20, 51, 8, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 11, 20, 56, 8, tzinfo=timezone.utc)
+    tau_prev = 8.86 / ACT365_MINUTES
+    tau_now = 3.86 / ACT365_MINUTES
+
+    # Near-ATM strike (|d1| < 3.5 at 3.86m) + phantom OTM strike (K=7090, |d1| ~ 6.16 at 3.86m)
+    strikes = {
+        7070.0: StrikePosition(strike_usd=7070.0, gex_1pct_usd=25_000_000.0, sigma=0.18, net_contracts=500.0),
+        7090.0: StrikePosition(strike_usd=7090.0, gex_1pct_usd=-1_000.0, sigma=0.18, net_contracts=-157_000.0),
+    }
+    v_prev = VolSurfaceInput(t0, 7065.0, 7065.0, 0.18, {}, "chain_0dte")
+    v_now = VolSurfaceInput(t1, 7068.48, 7068.48, 0.18, {}, "chain_0dte")
+
+    reading = compute_net_hedge_flow(strikes, v_now, v_prev, tau_now=tau_now, tau_prev=tau_prev)
+    clean_only = compute_net_hedge_flow(
+        {7070.0: strikes[7070.0]}, v_now, v_prev, tau_now=tau_now, tau_prev=tau_prev
+    )
+    # K=7090 (|d1_g| ~ 6.16 > 3.5) must be excluded completely rather than exploding to -$2.5B+
+    assert reading.gamma_flow_usd == pytest.approx(clean_only.gamma_flow_usd)
+    assert reading.charm_flow_usd == pytest.approx(clean_only.charm_flow_usd)
+    assert reading.cross_residual_usd == pytest.approx(clean_only.cross_residual_usd)
+    assert reading.net_hedge_flow_usd == pytest.approx(clean_only.net_hedge_flow_usd)
+    assert reading.net_hedge_flow_usd == pytest.approx(
+        reading.gamma_flow_usd
+        + reading.vanna_flow_usd
+        + reading.charm_flow_usd
+        + reading.cross_residual_usd,
+        abs=0.05,
     )
