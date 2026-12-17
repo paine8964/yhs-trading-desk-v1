@@ -135,6 +135,12 @@ class CollectorConfig:
     option_quotes_atm_count: int = 60
     option_quotes_recenter_pts: float = 25.0
     option_quotes_strike_step: float = 5.0
+    # [Change 2026-12-17] Per-contract option-quotes throttle & RTH index-price silence watchdog.
+    # Reason: Raw 60-contract 0DTE SPXW quotes burst to ~15k frames/s (~80M rows / 25+ GB JSONL in 2h),
+    # risking Dell disk/DuckDB EOD OOM; also upstream market WS can silently stop index-price while
+    # stock-trades stays alive. Set either to 0 to disable.
+    option_quotes_min_interval_sec: float = 1.0
+    index_price_silence_timeout_sec: float = 60.0
 
     @property
     def all_tickers(self) -> tuple[str, ...]:
@@ -355,6 +361,12 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         ),
         option_quotes_strike_step=_parse_float(
             os.getenv("OPTION_QUOTES_STRIKE_STEP"), 5.0, 0.5
+        ),
+        option_quotes_min_interval_sec=_parse_float(
+            os.getenv("OPTION_QUOTES_MIN_INTERVAL_SEC"), 1.0, 0.0
+        ),
+        index_price_silence_timeout_sec=_parse_float(
+            os.getenv("INDEX_PRICE_SILENCE_TIMEOUT_SEC"), 60.0, 0.0
         ),
     )
 

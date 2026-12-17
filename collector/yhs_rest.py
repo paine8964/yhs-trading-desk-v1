@@ -64,6 +64,7 @@ class YhsRestClient:
         self._rate_limiter = AsyncRateLimiter(max_requests=max_rpm, window_seconds=60.0)
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._flow_lock = asyncio.Lock()
+        self._client_lock = asyncio.Lock()
         self._etags: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
         self._timeout = httpx.Timeout(timeout_sec)
         self._client: httpx.AsyncClient | None = None
@@ -73,21 +74,55 @@ class YhsRestClient:
         self.quota_monthly_limit: int | None = None
         self.discover_capabilities: dict[str, dict[str, Any]] = {}
 
-    async def __aenter__(self) -> YhsRestClient:
-        self._client = httpx.AsyncClient(
+    def _build_async_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
             base_url=self._config.api_base_url,
             timeout=self._timeout,
             headers={"Accept": "application/json"},
         )
+
+    async def __aenter__(self) -> YhsRestClient:
+        self._client = self._build_async_client()
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.close()
 
     async def close(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
+        async with self._client_lock:
+            old_client = self._client
             self._client = None
+        if old_client is not None:
+            await old_client.aclose()
+
+    async def _reset_client(self, failed_client: httpx.AsyncClient | None) -> bool:
+        """Recreate the underlying httpx.AsyncClient once per broken pool instance."""
+        async with self._client_lock:
+            if self._client is None:
+                return False
+            if failed_client is not None and self._client is not failed_client:
+                return False
+            old_client = self._client
+            self._client = self._build_async_client()
+        try:
+            await old_client.aclose()
+        except Exception:
+            logger.debug("Ignoring error while closing stale httpx.AsyncClient", exc_info=True)
+        return True
+
+    @staticmethod
+    def _format_transport_error(exc: BaseException) -> str:
+        """Format transport exception and its underlying cause chain (never empty)."""
+        parts: list[str] = []
+        seen: set[int] = set()
+        cur: BaseException | None = exc
+        while cur is not None and id(cur) not in seen and len(parts) < 4:
+            seen.add(id(cur))
+            msg = str(cur).strip()
+            name = type(cur).__name__
+            parts.append(f"{name}({msg})" if msg else name)
+            cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        return " <- ".join(parts)
 
     def _require_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -162,6 +197,7 @@ class YhsRestClient:
             raise ValueError(f"{key_name} is not configured.")
 
         for attempt in range(1, max_retries + 1):
+            client_used = self._client
             try:
                 response = await self._execute_once(
                     method,
@@ -172,17 +208,31 @@ class YhsRestClient:
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 wait_sec = min(2.0 * (2 ** (attempt - 1)), 30.0)
+                exc_detail = self._format_transport_error(exc)
                 logger.warning(
                     "REST transport error on %s %s (attempt %d/%d): %s; retrying in %.1fs",
                     method,
                     path,
                     attempt,
                     max_retries,
-                    exc,
+                    exc_detail,
                     wait_sec,
                 )
                 if attempt == max_retries:
                     raise
+                if (
+                    isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError))
+                    and attempt % 2 == 0
+                ):
+                    if await self._reset_client(client_used):
+                        logger.warning(
+                            "Reset httpx AsyncClient connection pool after %s on %s %s (attempt %d/%d)",
+                            exc_detail,
+                            method,
+                            path,
+                            attempt,
+                            max_retries,
+                        )
                 await asyncio.sleep(wait_sec)
                 continue
 

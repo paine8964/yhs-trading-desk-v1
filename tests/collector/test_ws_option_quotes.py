@@ -140,3 +140,111 @@ def test_option_quotes_frame_recorded_and_relayed(tmp_path: Path) -> None:
         assert "ws_option_quotes" in ALLOWED_TODAY_STREAMS
     finally:
         rec._close_writers()
+
+
+def test_option_quotes_per_contract_throttle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leading-edge per-contract throttle drops rapid burst quotes within min_interval_sec."""
+    fake_now = [100.0]
+    monkeypatch.setattr("collector.ws_recorder.time.monotonic", lambda: fake_now[0])
+
+    cfg = _make_config(tmp_path, option_quotes_min_interval_sec=1.0)
+    relay = ThinRelayHub(cfg)
+    rec = DualWsRecorder(cfg, _DummyRest(), relay=relay)  # type: ignore[arg-type]
+    try:
+        frame_c1 = {
+            "channel": "option-quotes",
+            "rows": [
+                {"contract_symbol": "SPXW261217C07000000", "bid_price": 10.0, "ask_price": 10.2}
+            ],
+        }
+        frame_c2 = {
+            "channel": "option-quotes",
+            "rows": [
+                {"contract_symbol": "SPXW261217P07000000", "bid_price": 9.8, "ask_price": 10.0}
+            ],
+        }
+
+        # t=100.0: first quote for C and P both accepted
+        rec._handle_data_frame("market", frame_c1)
+        rec._handle_data_frame("market", frame_c2)
+        assert rec.summary_counts()["ws_option_quotes"] == 2
+        assert relay._published_counts.get("option_quotes") == 2
+
+        # t=100.4 (< 1.0s): burst for C is throttled
+        fake_now[0] = 100.4
+        rec._handle_data_frame("market", frame_c1)
+        assert rec.summary_counts()["ws_option_quotes"] == 2
+        assert rec._option_quotes_throttled_count == 1
+        assert relay._published_counts.get("option_quotes") == 2
+
+        # t=101.0 (>= 1.0s): next quote for C is accepted
+        fake_now[0] = 101.0
+        rec._handle_data_frame("market", frame_c1)
+        assert rec.summary_counts()["ws_option_quotes"] == 3
+        assert relay._published_counts.get("option_quotes") == 3
+    finally:
+        rec._close_writers()
+
+
+@pytest.mark.asyncio
+async def test_market_ws_index_price_silence_watchdog_forces_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WS[market] must return (triggering reconnect) when index-price goes silent during RTH."""
+    import asyncio
+
+    fake_now = [1000.0]
+    monkeypatch.setattr("collector.ws_recorder.time.monotonic", lambda: fake_now[0])
+    monkeypatch.setattr("collector.ws_recorder.is_rth_et", lambda: True)
+
+    class _SilentIndexWs:
+        subprotocol = "dataplus-v1"
+
+        def __init__(self) -> None:
+            self.step = 0
+            self.sent: list[str] = []
+
+        async def __aenter__(self) -> "_SilentIndexWs":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def send(self, raw: str) -> None:
+            self.sent.append(raw)
+
+        async def recv(self) -> str:
+            self.step += 1
+            if self.step == 1:
+                return json.dumps({"type": "hello"})
+            # Stock trades keep arriving, advancing clock past 60s with NO index-price
+            fake_now[0] += 35.0
+            return json.dumps(
+                {
+                    "channel": "stock-trades",
+                    "data": {"ticker": "SPY", "price_usd": 715.0, "size": 100},
+                }
+            )
+
+    ws_mock = _SilentIndexWs()
+    monkeypatch.setattr("collector.ws_recorder.websockets.connect", lambda *a, **kw: ws_mock)
+
+    cfg = _make_config(
+        tmp_path,
+        option_quotes_enabled=False,
+        index_price_silence_timeout_sec=60.0,
+    )
+    rec = DualWsRecorder(cfg, _DummyRest())  # type: ignore[arg-type]
+    stop = asyncio.Event()
+    try:
+        # Should exit _connect_and_consume cleanly once silent_sec >= 60s (after 2 stock-trade frames)
+        await asyncio.wait_for(
+            rec._connect_and_consume("market", "ws://mock/v1/stream", "tok", stop),
+            timeout=2.0,
+        )
+        assert ws_mock.step == 3
+        assert rec.summary_counts()["ws_stock_trades"] == 2
+    finally:
+        rec._close_writers()

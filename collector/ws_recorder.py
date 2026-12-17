@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import ssl
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -13,7 +14,7 @@ import certifi
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-from collector.config import CollectorConfig, today_et_str
+from collector.config import CollectorConfig, is_rth_et, today_et_str
 from collector.storage import JsonlAppender
 from collector.yhs_rest import YhsRestClient
 
@@ -82,6 +83,14 @@ class DualWsRecorder:
         self._active_option_contracts: list[str] = []
         self._option_quotes_anchor_spot: float | None = None
         self._option_quotes_session_date: str | None = None
+        # [Change 2026-12-17 | Per-contract option-quotes leading-edge throttle]
+        # Maps normalized contract_symbol -> monotonic timestamp of last persisted/relayed quote.
+        # Bounded by active subscribed contracts; pruned on unsubscribe/reconnect.
+        self._option_quotes_last_emit_mono: dict[str, float] = {}
+        self._option_quotes_throttled_count: int = 0
+        # [Change 2026-12-17 | RTH index-price silence watchdog]
+        # Tracks monotonic time of last index-price frame on the current WS[market] connection.
+        self._last_index_price_mono: float = time.monotonic()
 
     async def _get_fresh_stream_credentials(self) -> tuple[str, str, str]:
         """Fetch a fresh 10-min stream token using YHS_WS_API_KEY (0 quota units)."""
@@ -181,8 +190,36 @@ class DualWsRecorder:
                 self._active_option_contracts = []
                 self._option_quotes_anchor_spot = None
                 self._option_quotes_session_date = None
+                self._option_quotes_last_emit_mono.clear()
+                self._last_index_price_mono = time.monotonic()
 
             while not stop_event.is_set():
+                # [Change 2026-12-17 | RTH index-price silence watchdog]
+                # Reason: On 2026-12-17 11:30:04 ET, upstream Nightwatch stopped delivering index-price
+                # (and option-quotes) while stock-trades kept flowing on the same WS[market] socket,
+                # so ws.recv() never timed out and SPX candles froze indefinitely.
+                # Method: Track monotonic time since last index-price frame; if silent >= configured
+                # timeout (default 60s) during US RTH, return from _connect_and_consume() so
+                # _run_stream_loop() fetches a fresh token and reconnects WS[market].
+                # Future alternatives: send in-band re-subscribe before full reconnect, or track
+                # per-ticker silence separately for SPX vs VIX.
+                if (
+                    stream_kind == "market"
+                    and subscribed
+                    and self._config.index_tickers
+                    and self._config.index_price_silence_timeout_sec > 0.0
+                    and is_rth_et()
+                ):
+                    silent_sec = time.monotonic() - self._last_index_price_mono
+                    if silent_sec >= self._config.index_price_silence_timeout_sec:
+                        logger.warning(
+                            "WS[market] index-price silent for %.1fs during RTH "
+                            "(>= %.1fs); forcing reconnect to recover upstream subscription",
+                            silent_sec,
+                            self._config.index_price_silence_timeout_sec,
+                        )
+                        return
+
                 try:
                     raw_msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
                 except asyncio.TimeoutError:
@@ -303,6 +340,8 @@ class DualWsRecorder:
         to_sub = [sym for sym in desired if sym not in current_set]
 
         if to_unsub:
+            for sym in to_unsub:
+                self._option_quotes_last_emit_mono.pop(sym.upper(), None)
             await ws.send(
                 json.dumps(
                     {
@@ -378,14 +417,33 @@ class DualWsRecorder:
                     )
                 )
             ):
+                sym = str(
+                    record.get("contract_symbol")
+                    or record.get("symbol")
+                    or record.get("contract")
+                    or ""
+                ).upper()
+                # [Change 2026-12-17 | Per-contract leading-edge option-quotes throttle]
+                # Reason: Raw 60-contract 0DTE SPXW option-quotes burst to ~15,000 frames/s (~80M rows /
+                # 25+ GB raw JSONL in 2 hours) due to NBBO size-only micro-jitter, risking Dell disk
+                # exhaustion, EOD DuckDB max_temp_size failure, and ThinRelayHub queue overflow.
+                # Method: Allow at most 1 record per contract_symbol every option_quotes_min_interval_sec
+                # (default 1.0s -> <=60 rows/s, ~350 MB JSONL / ~30-50 MB ZSTD Parquet per day).
+                # Set OPTION_QUOTES_MIN_INTERVAL_SEC=0 in .env to disable throttling and record full ticks.
+                # Future alternatives: (1) trailing-edge 1s coalescing buffer (emit latest quote per second
+                # instead of first), (2) price-change-only filter (emit only when bid_price or ask_price
+                # changes, ignoring size jitter), or (3) direct Parquet/chunked writer bypassing JSONL.
+                min_interval = self._config.option_quotes_min_interval_sec
+                if min_interval > 0.0 and sym:
+                    now_mono = time.monotonic()
+                    last_mono = self._option_quotes_last_emit_mono.get(sym)
+                    if last_mono is not None and (now_mono - last_mono) < min_interval:
+                        self._option_quotes_throttled_count += 1
+                        continue
+                    self._option_quotes_last_emit_mono[sym] = now_mono
+
                 self._option_quotes_writer.append(record)
                 if self._relay is not None:
-                    sym = str(
-                        record.get("contract_symbol")
-                        or record.get("symbol")
-                        or record.get("contract")
-                        or ""
-                    ).upper()
                     opt_tk = str(
                         record.get("ticker")
                         or record.get("underlying_symbol")
@@ -396,6 +454,7 @@ class DualWsRecorder:
             elif channel == "index-price" or (
                 not channel and record.get("ticker") in self._config.index_tickers
             ):
+                self._last_index_price_mono = time.monotonic()
                 self._index_writer.append(record)
                 if self._relay is not None:
                     self._relay.publish("index_price", record, ticker=tk)
