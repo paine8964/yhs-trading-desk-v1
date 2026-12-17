@@ -535,6 +535,8 @@ body {
 .layer-chip.on[data-group="vwap"] .chip-dot { background: #eab308; }
 .layer-chip.on[data-group="bias"] .chip-dot { background: var(--emerald); }
 .layer-chip.on[data-group="chart"] .chip-dot { background: var(--text-primary); }
+.layer-chip.on[data-group="ict"] .chip-dot { background: #a78bfa; }
+.layer-chip.on[data-group="greek"] .chip-dot { background: #4ade80; }
 .layer-chip.disabled,
 .layer-chip:disabled {
   opacity: 0.42;
@@ -1309,7 +1311,7 @@ body {
   top: 88px;
   left: 8px;
   z-index: 80;
-  width: 344px;
+  width: 396px;
   max-height: 76vh;
   display: flex;
   flex-direction: column;
@@ -1442,4 +1444,43 @@ body {
   color: var(--text-primary);
   min-width: 32px;
   text-align: right;
+}
+.theme-check-inp {
+  width: 14px;
+  height: 14px;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+.theme-select {
+  background: #0b1120;
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 2px 4px;
+  font-size: 10px;
+  cursor: pointer;
+}
+.theme-line-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: default;
+}
+.theme-line-label {
+  min-width: 58px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.theme-line-row .theme-select {
+  flex: 1;
+  min-width: 0;
+}
+.theme-save-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.theme-save-btn.dirty {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: #38bdf8;
+  color: #e0f2fe;
 }

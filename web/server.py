@@ -762,6 +762,16 @@ class WarRoomController:
             await self._broadcast_state_snapshot()
 
 
+class _RevalidatingStaticFiles(StaticFiles):
+    """StaticFiles that sends `Cache-Control: no-cache` so ES modules always revalidate via ETag."""
+
+    async def get_response(self, path: str, scope: Any) -> Any:
+        resp = await super().get_response(path, scope)
+        if resp.status_code in (200, 304):
+            resp.headers.setdefault("Cache-Control", "no-cache")
+        return resp
+
+
 def create_app(
     archive_root: Path | None = None,
     hub_url: str | None = None,
@@ -814,7 +824,7 @@ def create_app(
     # Safe even before web/static/ is created in Task 9
     app.mount(
         "/static",
-        StaticFiles(directory=resolved_static, check_dir=False),
+        _RevalidatingStaticFiles(directory=resolved_static, check_dir=False),
         name="static",
     )
 
@@ -822,7 +832,11 @@ def create_app(
     async def get_root() -> Any:
         index_file = controller.static_dir / "index.html"
         if index_file.is_file():
-            return FileResponse(index_file, media_type="text/html")
+            return FileResponse(
+                index_file,
+                media_type="text/html",
+                headers={"Cache-Control": "no-cache"},
+            )
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
             content={"detail": "web/static/index.html not found"},

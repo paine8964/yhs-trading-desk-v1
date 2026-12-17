@@ -73,8 +73,8 @@ class VannaFlipRenderer {
 
       if (Number.isFinite(anchorPx)) {
         const yCur = series.priceToCoordinate(anchorPx);
+        const vfColor = p._theme?.vanna_flip || "#4ade80";
         if (yCur !== null && Number.isFinite(yCur) && yCur >= 8 && yCur <= h - 8) {
-          const vfColor = p._theme?.vanna_flip || "#4ade80";
           const startX = coords.length > 0 ? coords[coords.length - 1].x : 0;
           ctx.save();
           ctx.setLineDash([5, 4]);
@@ -94,6 +94,23 @@ class VannaFlipRenderer {
 
           ctx.fillStyle = "rgba(11, 16, 24, 0.9)";
           ctx.strokeStyle = hexRgba(vfColor, 0.85);
+          ctx.lineWidth = 1;
+          ctx.fillRect(lx, ly, tw, 17);
+          ctx.strokeRect(lx, ly, tw, 17);
+          ctx.fillStyle = vfColor;
+          ctx.fillText(label, lx + 6, ly + 12);
+        } else if (yCur !== null && Number.isFinite(yCur)) {
+          const isAbove = yCur < 8;
+          const arrow = isAbove ? "↑" : "↓";
+          const posHint = isAbove ? "视野上方" : "视野下方";
+          const label = `${arrow} Vanna Flip ${anchorPx.toFixed(1)} (${posHint})`;
+          ctx.font = "600 10px 'JetBrains Mono', 'SF Mono', monospace";
+          const tw = ctx.measureText(label).width + 12;
+          const lx = Math.max(10, w - tw - 10);
+          const ly = isAbove ? 8 : Math.max(8, h - 25);
+
+          ctx.fillStyle = "rgba(11, 16, 24, 0.86)";
+          ctx.strokeStyle = hexRgba(vfColor, 0.65);
           ctx.lineWidth = 1;
           ctx.fillRect(lx, ly, tw, 17);
           ctx.strokeRect(lx, ly, tw, 17);

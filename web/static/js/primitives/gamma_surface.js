@@ -13,7 +13,8 @@ function clamp01(x) {
 
 /**
  * Resolve any 1m Unix timestamp onto the active chart's X pixel coordinate, even when
- * the candlestick series is aggregated at 2m/3m/5m/15m/30m/60m (where timeToCoordinate returns null).
+ * the candlestick series is aggregated at 2m/3m/5m/15m/30m/60m (where timeToCoordinate returns null
+ * and Lightweight-Charts v5 logicalToCoordinate returns 0 for non-integer logical indices).
  */
 export function resolveTimeCoordinate(timeScale, barTimes, tfMin, targetSec) {
   const direct = timeScale.timeToCoordinate(targetSec);
@@ -22,24 +23,57 @@ export function resolveTimeCoordinate(timeScale, barTimes, tfMin, targetSec) {
 
   const stepSec = Math.max(60, Number(tfMin || 1) * 60);
   const n = barTimes.length;
-  let logicalIdx;
-  if (targetSec <= barTimes[0]) {
-    logicalIdx = (targetSec - barTimes[0]) / stepSec;
-  } else if (targetSec >= barTimes[n - 1]) {
-    logicalIdx = n - 1 + (targetSec - barTimes[n - 1]) / stepSec;
-  } else {
-    let lo = 0;
-    let hi = n - 1;
-    while (lo + 1 < hi) {
-      const mid = (lo + hi) >> 1;
-      if (barTimes[mid] <= targetSec) lo = mid;
-      else hi = mid;
-    }
-    const span = Math.max(1, barTimes[hi] - barTimes[lo]);
-    logicalIdx = lo + (targetSec - barTimes[lo]) / span;
+
+  const barX = (idx) => {
+    const x = timeScale.timeToCoordinate(barTimes[idx]);
+    if (x !== null && Number.isFinite(x)) return x;
+    const lx = timeScale.logicalToCoordinate(idx);
+    return lx !== null && Number.isFinite(lx) ? lx : null;
+  };
+
+  if (n === 1) {
+    const x0 = barX(0);
+    if (x0 === null) return null;
+    const xNext = timeScale.logicalToCoordinate(1);
+    const xPrev = timeScale.logicalToCoordinate(0);
+    const pxPerBar =
+      xNext !== null &&
+      xPrev !== null &&
+      Number.isFinite(xNext - xPrev) &&
+      Math.abs(xNext - xPrev) > 0.1
+        ? xNext - xPrev
+        : 6;
+    return x0 + ((targetSec - barTimes[0]) / stepSec) * pxPerBar;
   }
-  const cx = timeScale.logicalToCoordinate(logicalIdx);
-  return cx !== null && Number.isFinite(cx) ? cx : null;
+
+  if (targetSec <= barTimes[0]) {
+    const x0 = barX(0);
+    const x1 = barX(1);
+    if (x0 === null || x1 === null) return null;
+    const dt = Math.max(1, barTimes[1] - barTimes[0]);
+    return x0 + ((targetSec - barTimes[0]) / dt) * (x1 - x0);
+  }
+
+  if (targetSec >= barTimes[n - 1]) {
+    const x0 = barX(n - 2);
+    const x1 = barX(n - 1);
+    if (x0 === null || x1 === null) return null;
+    const dt = Math.max(1, barTimes[n - 1] - barTimes[n - 2]);
+    return x1 + ((targetSec - barTimes[n - 1]) / dt) * (x1 - x0);
+  }
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (barTimes[mid] <= targetSec) lo = mid;
+    else hi = mid;
+  }
+  const xLo = barX(lo);
+  const xHi = barX(hi);
+  if (xLo === null || xHi === null) return null;
+  const span = Math.max(1, barTimes[hi] - barTimes[lo]);
+  return xLo + ((targetSec - barTimes[lo]) / span) * (xHi - xLo);
 }
 
 function mapGexColor(valMusd, scaleMusd, isStale, theme) {

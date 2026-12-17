@@ -616,8 +616,6 @@ export class BandsVwapManager {
 
     const th = this._theme || {};
     const emCol = th.em_band || "#7c9bc8";
-    const vwapCol = th.vwap || "#eab308";
-    const fvwapCol = th.flow_vwap || "#fb923c";
 
     if (f.em_cone && pts.coneUp?.length) {
       const last = pts.coneUp[pts.coneUp.length - 1];
@@ -662,14 +660,6 @@ export class BandsVwapManager {
         color: emCol,
         bg: "rgba(22, 32, 50, 0.72)",
       });
-    }
-    if (f.spx_vwap && pts.spxVwapPts?.length) {
-      const last = pts.spxVwapPts[pts.spxVwapPts.length - 1];
-      items.push({ series: this.spxVwapSeries, time: last.time, value: last.value, label: `VWAP ${last.value.toFixed(1)}`, color: vwapCol });
-    }
-    if (f.flow_vwap && pts.flowVwapPts?.length) {
-      const last = pts.flowVwapPts[pts.flowVwapPts.length - 1];
-      items.push({ series: this.flowVwapSeries, time: last.time, value: last.value, label: `F-VWAP ${last.value.toFixed(1)}`, color: fvwapCol });
     }
     this.endLabelsPrimitive.setItems(
       this.chart,

@@ -76,7 +76,7 @@ class DarkPoolLevelsRenderer {
         const isExt = Boolean(lvl.is_extended);
         const weight = Number.isFinite(offVol) ? Math.max(0.15, Math.min(1, offVol / maxOff)) : 0.4;
 
-        const dpHex = p._theme?.darkpool || "#60a5fa";
+        const dpHex = this._p._theme?.darkpool || "#60a5fa";
         ctx.save();
         ctx.strokeStyle = isExt
           ? "rgba(148, 163, 184, 0.34)"

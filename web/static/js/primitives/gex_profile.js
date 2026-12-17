@@ -88,20 +88,21 @@ function drawLabelPill(ctx, text, anchorX, y, alignRight, bg, border, textColor)
   ctx.restore();
 }
 
-function drawDiamondDottedLine(ctx, y, width, color, dashPattern = [5, 5], stepPx = 46) {
+function drawDiamondDottedLine(ctx, y, x0, x1, color, lineWidth = 1.4, dashPattern = [5, 5], stepPx = 46) {
+  if (x1 <= x0) return;
   ctx.save();
   ctx.strokeStyle = color;
-  ctx.lineWidth = 1.4;
+  ctx.lineWidth = lineWidth;
   ctx.setLineDash(dashPattern);
   ctx.beginPath();
-  ctx.moveTo(0, y);
-  ctx.lineTo(width, y);
+  ctx.moveTo(x0, y);
+  ctx.lineTo(x1, y);
   ctx.stroke();
   ctx.setLineDash([]);
 
   ctx.fillStyle = color;
-  const r = 3;
-  for (let x = 28; x < width - 24; x += stepPx) {
+  const r = Math.max(2.5, Math.min(4.5, lineWidth + 1.5));
+  for (let x = x0 + 28; x < x1 - 24; x += stepPx) {
     ctx.beginPath();
     ctx.moveTo(x, y - r);
     ctx.lineTo(x + r, y);
@@ -110,6 +111,44 @@ function drawDiamondDottedLine(ctx, y, width, color, dashPattern = [5, 5], stepP
     ctx.closePath();
     ctx.fill();
   }
+  ctx.restore();
+}
+
+function drawStyledLevelLine(ctx, y, x0, x1, color, style = "solid", width = 1.8) {
+  if (x1 <= x0) return;
+  const lw = Math.max(0.8, Math.min(4, Number(width) || 1.8));
+  if (style === "diamond") {
+    drawDiamondDottedLine(ctx, y, x0, x1, hexRgba(color, 0.86), lw, [5, 5], 46);
+    return;
+  }
+  ctx.save();
+  if (style === "halo") {
+    ctx.strokeStyle = hexRgba(color, 0.25);
+    ctx.lineWidth = lw * 3;
+    ctx.beginPath();
+    ctx.moveTo(x0, y);
+    ctx.lineTo(x1, y);
+    ctx.stroke();
+
+    ctx.shadowColor = hexRgba(color, 0.9);
+    ctx.shadowBlur = 10;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    ctx.moveTo(x0, y);
+    ctx.lineTo(x1, y);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lw;
+  if (style === "dashed") ctx.setLineDash([6, 4]);
+  else if (style === "dotted") ctx.setLineDash([2, 4]);
+  ctx.beginPath();
+  ctx.moveTo(x0, y);
+  ctx.lineTo(x1, y);
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -173,30 +212,32 @@ class GexProfileRenderer {
       const flip = toFinitePos(gexWalls?.gamma_flip);
       const repaired = Boolean(gexWalls?.walls_repaired);
 
-      // 1) King (Golden Magnet Halo) & Gamma Flip (Amber solid line) — highest pill priority
+      const th = this._p._theme || {};
+      const resolveLineSpan = (spanMode) => {
+        if (spanMode === "label_only") return null;
+        if (spanMode === "right") return [Math.max(0, labelRightEdge - 140), w];
+        return [0, w];
+      };
+
+      // 1) King & Gamma Flip — highest pill priority
       if (showKingFlip && gexWalls) {
         if (king !== null) {
           const y = series.priceToCoordinate(king);
           if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
             const isCwMag = cw !== null && Math.abs(king - cw) < 1e-4;
-            ctx.save();
-            ctx.strokeStyle = "rgba(251, 191, 36, 0.25)";
-            ctx.lineWidth = 6;
-            ctx.beginPath();
-            ctx.moveTo(0, y);
-            ctx.lineTo(w, y);
-            ctx.stroke();
-
-            const kingCol = this._p._theme?.gex_king || "#fbbf24";
-            ctx.shadowColor = hexRgba(kingCol, 0.9);
-            ctx.shadowBlur = 10;
-            ctx.strokeStyle = kingCol;
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.moveTo(0, y);
-            ctx.lineTo(w, y);
-            ctx.stroke();
-            ctx.restore();
+            const kingCol = th.gex_king || "#fbbf24";
+            const span = resolveLineSpan(th.gex_king_span || "full");
+            if (span) {
+              drawStyledLevelLine(
+                ctx,
+                y,
+                span[0],
+                span[1],
+                kingCol,
+                th.gex_king_style || "halo",
+                th.gex_king_width ?? 2
+              );
+            }
 
             const tag = isCwMag ? `CW·MAG ${fmtStrike(king)}` : `KING ${fmtStrike(king)}`;
             drawLevelPillWithGuide(tag, y, "rgba(24, 18, 6, 0.94)", kingCol, kingCol);
@@ -206,15 +247,19 @@ class GexProfileRenderer {
         if (flip !== null) {
           const y = series.priceToCoordinate(flip);
           if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            const flipCol = this._p._theme?.gex_flip || "#f59e0b";
-            ctx.save();
-            ctx.strokeStyle = flipCol;
-            ctx.lineWidth = 1.8;
-            ctx.beginPath();
-            ctx.moveTo(0, y);
-            ctx.lineTo(w, y);
-            ctx.stroke();
-            ctx.restore();
+            const flipCol = th.gex_flip || "#f59e0b";
+            const span = resolveLineSpan(th.gex_flip_span || "full");
+            if (span) {
+              drawStyledLevelLine(
+                ctx,
+                y,
+                span[0],
+                span[1],
+                flipCol,
+                th.gex_flip_style || "solid",
+                th.gex_flip_width ?? 1.8
+              );
+            }
 
             drawLevelPillWithGuide(
               `FLIP ${fmtStrike(flip)}`,
@@ -227,7 +272,7 @@ class GexProfileRenderer {
         }
       }
 
-      // 2) GEX Walls (CW / PW diamond-dotted lines)
+      // 2) GEX Walls (CW / PW customizable lines)
       if (showWalls && gexWalls) {
         const kingCoversCw =
           showKingFlip && king !== null && cw !== null && Math.abs(king - cw) < 1e-4;
@@ -235,8 +280,19 @@ class GexProfileRenderer {
         if (cw !== null && !kingCoversCw) {
           const y = series.priceToCoordinate(cw);
           if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            const cwCol = this._p._theme?.gex_call_wall || "#22d3ee";
-            drawDiamondDottedLine(ctx, y, w, hexRgba(cwCol, 0.85), [6, 5], 50);
+            const cwCol = th.gex_call_wall || "#22d3ee";
+            const span = resolveLineSpan(th.gex_call_wall_span || "full");
+            if (span) {
+              drawStyledLevelLine(
+                ctx,
+                y,
+                span[0],
+                span[1],
+                cwCol,
+                th.gex_call_wall_style || "diamond",
+                th.gex_call_wall_width ?? 1.5
+              );
+            }
             const tag = repaired ? `CW ${fmtStrike(cw)}*` : `CW ${fmtStrike(cw)}`;
             drawLevelPillWithGuide(
               tag,
@@ -251,8 +307,19 @@ class GexProfileRenderer {
         if (pw !== null) {
           const y = series.priceToCoordinate(pw);
           if (y !== null && Number.isFinite(y) && y >= -12 && y <= h + 12) {
-            const pwCol = this._p._theme?.gex_put_wall || "#c084fc";
-            drawDiamondDottedLine(ctx, y, w, hexRgba(pwCol, 0.88), [5, 5], 46);
+            const pwCol = th.gex_put_wall || "#c084fc";
+            const span = resolveLineSpan(th.gex_put_wall_span || "full");
+            if (span) {
+              drawStyledLevelLine(
+                ctx,
+                y,
+                span[0],
+                span[1],
+                pwCol,
+                th.gex_put_wall_style || "diamond",
+                th.gex_put_wall_width ?? 1.5
+              );
+            }
             const tag = repaired ? `PW ${fmtStrike(pw)}*` : `PW ${fmtStrike(pw)}`;
             drawLevelPillWithGuide(
               tag,

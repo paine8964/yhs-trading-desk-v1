@@ -250,13 +250,22 @@ class WarRoomApp {
     if (!theme) return;
     this.activeTheme = theme;
     const L = window.LightweightCharts;
+    const gridStyleMap = {
+      solid: L.LineStyle.Solid,
+      dashed: L.LineStyle.Dashed,
+      dotted: L.LineStyle.Dotted,
+      sparse_dotted: L.LineStyle.SparseDotted,
+    };
+    const lwcGridStyle = gridStyleMap[theme.grid_style] ?? L.LineStyle.Solid;
+    const gridVisible = theme.grid_visible !== false;
+    const gridCol = hexRgba(theme.grid_color || "#1d2636", theme.grid_opacity ?? 0.55);
     const chartPatch = {
       layout: {
         background: { type: L.ColorType.Solid, color: theme.chart_bg || "#0b0e14" },
       },
       grid: {
-        vertLines: { color: hexRgba(theme.grid_color || "#1d2636", 0.55) },
-        horzLines: { color: hexRgba(theme.grid_color || "#1d2636", 0.55) },
+        vertLines: { visible: gridVisible, color: gridCol, style: lwcGridStyle },
+        horzLines: { visible: gridVisible, color: gridCol, style: lwcGridStyle },
       },
     };
     if (this.mainChart) this.mainChart.applyOptions(chartPatch);
@@ -275,13 +284,13 @@ class WarRoomApp {
       });
     }
 
-    if (this.gammaSurfacePrimitive) this.gammaSurfacePrimitive.setTheme(theme);
-    if (this.vannaFlipPrimitive) this.vannaFlipPrimitive.setTheme(theme);
-    if (this.cexOverlayPrimitive) this.cexOverlayPrimitive.setTheme(theme);
-    if (this.gexPrimitive) this.gexPrimitive.setTheme(theme);
-    if (this.bandsVwap) this.bandsVwap.setTheme(theme);
-    if (this.dpPrimitive) this.dpPrimitive.setTheme(theme);
-    if (this.ictPrimitive) this.ictPrimitive.setTheme(theme);
+    this.gammaSurfacePrimitive?.setTheme?.(theme);
+    this.vannaFlipPrimitive?.setTheme?.(theme);
+    this.cexOverlayPrimitive?.setTheme?.(theme);
+    this.gexPrimitive?.setTheme?.(theme);
+    this.bandsVwap?.setTheme?.(theme);
+    this.dpPrimitive?.setTheme?.(theme);
+    this.ictPrimitive?.setTheme?.(theme);
   }
 
   _loadRightBarMode() {

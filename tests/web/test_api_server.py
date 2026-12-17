@@ -276,10 +276,17 @@ def test_auto_start_replay_pause_resume_static_and_ws_errors(tmp_path: Path) -> 
         r_idx = client.get("/")
         assert r_idx.status_code == 200
         assert "War Room" in r_idx.text
+        assert r_idx.headers.get("cache-control") == "no-cache"
 
         r_css = client.get("/static/css/app.css")
         assert r_css.status_code == 200
         assert "color" in r_css.text
+        assert r_css.headers.get("cache-control") == "no-cache"
+        etag = r_css.headers.get("etag")
+        assert etag
+        r_css_304 = client.get("/static/css/app.css", headers={"If-None-Match": etag})
+        assert r_css_304.status_code == 304
+        assert r_css_304.headers.get("cache-control") == "no-cache"
 
         # Wait briefly for auto-started replay to process events
         deadline = time.monotonic() + 2.0
