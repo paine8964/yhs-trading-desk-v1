@@ -1,5 +1,30 @@
 # Project Guidelines — YHS Trading Desk
 
+## Multi-Agent Git Worktree & Isolation Rules
+
+Both **Antigravity** and **Codex** collaborate on this repo using isolated `git worktree` checkouts under `.worktrees/`.
+
+### Workspace & Branch Layout
+
+| Directory | Branch | Port | Role |
+| :--- | :--- | :--- | :--- |
+| Repo root | `main` | `8000` | Stable baseline; no direct feature development |
+| `.worktrees/codex` (or `codex-<module>`) | `dev/codex` or `codex/<module>` | `8001` | Codex independent development |
+| `.worktrees/antigravity` (or `agy-<module>`) | `dev/antigravity` or `agy/<module>` | `8002` | Antigravity independent development |
+| `.worktrees/integration` | `integration` | `8003` | Cross-review, merge, and acceptance testing |
+
+### Ownership & Workflow Discipline
+
+- **Never develop directly on `main`**: Create or switch into your own worktree branched from the latest `main` before editing code. Keep `main` clean.
+- **Strict write isolation**: Modify only your own worktree and branches. You may inspect the other agent's commits/diffs read-only (`git diff main...<branch>`, `git diff <branchA> <branchB>`), and never modify, reset, or delete the other agent's worktree, branch, or uncommitted files.
+- **Aligned baseline & atomic commits**: Start parallel tasks from the same `main` commit and commit each completed logical unit on your branch before cross-review.
+- **Single-writer integration**: Only one user-designated agent writes to `.worktrees/integration` at a time. Merge into `main` only after diff review, passing tests, and explicit user approval.
+
+### Runtime & Shared Resource Isolation
+
+- **Ports, logs, & writable state**: Run each worktree's web server on its assigned port (`8000`–`8003`) and isolate writable databases/logs per worktree. Keep `.env` untracked.
+- **Single live collector**: Because all Nightwatch API keys share one account quota/rate limit, never run live collectors concurrently across worktrees. Treat `data_lake/` as read-only in dev worktrees and prefer historical replay data for development and A/B comparison.
+
 ## Nightwatch (夜航社) Data API & MCP
 
 - **REST API**: `https://api.yehangshe.com/v1/*` (`GET /v1/discover` for capabilities/quota; `GET /v1/openapi.json` for OpenAPI 3.1 schema).
