@@ -1015,3 +1015,136 @@ async def test_relay_live_feed_survives_malformed_json_200_from_bootstrap_and_sn
         finally:
             stop2.set()
             await asyncio.wait_for(task2, timeout=2.0)
+
+
+def test_relay_live_feed_default_channels_exclude_option_quotes() -> None:
+    """RelayLiveFeed must subscribe with an explicit channel whitelist excluding option_quotes."""
+    from urllib.parse import parse_qs, urlsplit
+
+    from core.engine.feeds import DEFAULT_LIVE_CHANNELS
+
+    eng = CoreEngine()
+    feed = RelayLiveFeed("ws://127.0.0.1:8765/relay", eng, tickers=("SPX", "SPY"))
+    q = parse_qs(urlsplit(feed.ws_url).query)
+    assert q["tickers"] == ["SPX,SPY"]
+    subscribed_channels = set(q["channels"][0].split(","))
+    assert subscribed_channels == set(DEFAULT_LIVE_CHANNELS)
+    assert "index_price" in subscribed_channels
+    assert "stock_trades" in subscribed_channels
+    assert "option_quotes" not in subscribed_channels
+
+    # Explicit channels query param on hub_url must be preserved verbatim
+    custom = RelayLiveFeed(
+        "ws://127.0.0.1:8765/relay?channels=index_price,flow",
+        eng,
+        tickers=("SPX",),
+    )
+    q_custom = parse_qs(urlsplit(custom.ws_url).query)
+    assert q_custom["channels"] == ["index_price,flow"]
+
+
+@pytest.mark.asyncio
+async def test_relay_live_feed_refreshes_capabilities_updates_freshness_threshold() -> None:
+    """Periodic /capabilities refresh must update GreekSurfaceEngine threshold when burst ends."""
+    caps_calls = 0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal caps_calls
+        if request.url.path == "/capabilities":
+            caps_calls += 1
+            interval = 120 if caps_calls == 1 else 900
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "session_date": "2026-12-17",
+                    "pro_plus": {
+                        "active_heatmap_gex_interval_sec": interval,
+                        "channels": {"dealer_heatmap_live_gex": "active"},
+                    },
+                    "ts_utc": f"2026-12-17T15:55:0{min(caps_calls, 9)}Z",
+                },
+            )
+        if request.url.path.startswith("/bootstrap"):
+            return httpx.Response(status_code=200, json={"enabled": False})
+        if request.url.path == "/snapshots":
+            return httpx.Response(status_code=200, json={"snapshots": []})
+        return httpx.Response(status_code=404, json={"error": "not_found"})
+
+    ws_frames: asyncio.Queue[str] = asyncio.Queue()
+    await ws_frames.put(
+        json.dumps(
+            {
+                "seq": 1,
+                "channel": "dealer_heatmap_live_gex",
+                "ticker": "SPX",
+                "ts_utc": "2026-12-17T15:46:30Z",
+                "data": {
+                    "ticker": "SPX",
+                    "metric": "gex",
+                    "data": {
+                        "ticker": "SPX",
+                        "generated_at": "2026-12-17T15:46:30Z",
+                        "source_at": "2026-12-17T15:46:30Z",
+                        "spot_usd": 7075.0,
+                        "expirations": ["2026-12-17"],
+                        "strikes_usd": [[7065.0, 7075.0, 7085.0]],
+                        "net_usd": [[-50_000_000.0, 30_000_000.0, 80_000_000.0]],
+                    },
+                },
+            }
+        )
+    )
+    await ws_frames.put(
+        json.dumps(
+            {
+                "seq": 2,
+                "channel": "index_price",
+                "ticker": "SPX",
+                "ts_utc": "2026-12-17T15:55:00Z",
+                "data": {
+                    "ticker": "SPX",
+                    "index_points": 7076.0,
+                    "as_of": "2026-12-17T15:55:00Z",
+                },
+            }
+        )
+    )
+
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(_handler)
+
+    def _client_factory(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    eng = CoreEngine()
+    feed = RelayLiveFeed(
+        "ws://127.0.0.1:8765/relay",
+        eng,
+        tickers=("SPX",),
+        capabilities_refresh_sec=0.05,
+    )
+    updated_after_refresh = asyncio.Event()
+
+    def _on_upd(_sigs: list) -> None:
+        if eng.last_applied_seq >= 2:
+            ov = eng.greek_surface.get_realtime_overlay("SPX", slot="0dte")
+            if ov["freshness"]["threshold_sec"] == pytest.approx(1800.0):
+                updated_after_refresh.set()
+
+    stop = asyncio.Event()
+    with (
+        patch("core.engine.feeds.websockets.connect", return_value=_InMemoryWs(ws_frames)),
+        patch("core.engine.feeds.httpx.AsyncClient", side_effect=_client_factory),
+    ):
+        task = asyncio.create_task(feed.run(stop, on_update=_on_upd))
+        try:
+            await asyncio.wait_for(updated_after_refresh.wait(), timeout=2.0)
+            ov = eng.greek_surface.get_realtime_overlay("SPX", slot="0dte")
+            assert ov["freshness"]["threshold_sec"] == pytest.approx(1800.0)
+            assert ov["freshness"]["is_stale"] is False
+            assert caps_calls >= 2
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=2.0)
+

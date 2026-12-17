@@ -37,6 +37,23 @@ DEFAULT_CORE_TICKERS: tuple[str, ...] = (
     "BE",
 )
 
+# Explicit channel whitelist for RelayLiveFeed so ThinRelayHub filters out
+# high-frequency unused channels (e.g. option_quotes ~15k frames/s) before
+# JSON serialization and queueing, preventing queue overflow & candle lag.
+DEFAULT_LIVE_CHANNELS: tuple[str, ...] = (
+    "index_price",
+    "stock_trades",
+    "flow",
+    "dealer_gex",
+    "dealer_heatmap",
+    "dealer_gex_live",
+    "dealer_heatmap_live_gex",
+    "chain_snapshot",
+    "chain_greeks",
+    "darkpool_levels",
+    "capabilities",
+)
+
 _IGNORE_WS_CHANNELS = frozenset({"hello", "heartbeat", "ping", "pong", "subscribed", "ack"})
 _PRO_PLUS_WARMUP_CHANNELS = frozenset({"dealer_gex_live", "dealer_heatmap_live_gex"})
 _MERGE_KEY = itemgetter(0, 1)
@@ -68,7 +85,9 @@ def _duck_ts_to_utc(val: Any) -> datetime:
 
 
 def _derive_relay_urls(
-    hub_url: str, tickers: tuple[str, ...]
+    hub_url: str,
+    tickers: tuple[str, ...],
+    channels: tuple[str, ...] = DEFAULT_LIVE_CHANNELS,
 ) -> tuple[str, str]:
     parsed = urlsplit(hub_url.strip())
     scheme = parsed.scheme.lower()
@@ -88,6 +107,8 @@ def _derive_relay_urls(
     query_dict = parse_qs(parsed.query, keep_blank_values=False)
     if tickers and "tickers" not in query_dict:
         query_dict["tickers"] = [",".join(tickers)]
+    if channels and "channels" not in query_dict:
+        query_dict["channels"] = [",".join(channels)]
     ws_query = urlencode(query_dict, doseq=True)
 
     ws_url = urlunsplit((ws_scheme, parsed.netloc, ws_path, ws_query, ""))
@@ -147,13 +168,19 @@ class RelayLiveFeed:
         tickers: tuple[str, ...] = DEFAULT_CORE_TICKERS,
         relay_token: str = "",
         primary_ticker: str = "SPX",
+        channels: tuple[str, ...] = DEFAULT_LIVE_CHANNELS,
+        capabilities_refresh_sec: float = 60.0,
     ) -> None:
         self.hub_url = hub_url
         self.engine = engine
         self.tickers = tuple(t.strip().upper() for t in tickers if t.strip())
+        self.channels = tuple(c.strip().lower() for c in channels if c.strip())
         self.relay_token = relay_token.strip()
         self.primary_ticker = primary_ticker.strip().upper() or "SPX"
-        self.ws_url, self.http_base_url = _derive_relay_urls(hub_url, self.tickers)
+        self.capabilities_refresh_sec = float(capabilities_refresh_sec)
+        self.ws_url, self.http_base_url = _derive_relay_urls(
+            hub_url, self.tickers, self.channels
+        )
 
     async def _fetch_bootstrap_and_snapshots(
         self, client: httpx.AsyncClient
@@ -381,6 +408,49 @@ class RelayLiveFeed:
 
                 stop_wait_task = asyncio.create_task(stop_event.wait())
                 msg_task: asyncio.Task[str | bytes] | None = None
+                caps_task: asyncio.Task[None] | None = None
+
+                if self.capabilities_refresh_sec > 0.0:
+                    last_caps_fp = (
+                        {k: v for k, v in caps.items() if k != "ts_utc"}
+                        if isinstance(caps, dict)
+                        else None
+                    )
+
+                    async def _refresh_capabilities_loop() -> None:
+                        nonlocal last_caps_fp
+                        while not stop_event.is_set():
+                            try:
+                                await asyncio.wait_for(
+                                    stop_event.wait(),
+                                    timeout=self.capabilities_refresh_sec,
+                                )
+                                break
+                            except asyncio.TimeoutError:
+                                pass
+                            next_caps = await self._fetch_capabilities(http_client)
+                            if not isinstance(next_caps, dict):
+                                continue
+                            next_fp = {
+                                k: v for k, v in next_caps.items() if k != "ts_utc"
+                            }
+                            if next_fp == last_caps_fp:
+                                continue
+                            last_caps_fp = next_fp
+                            self.engine.on_event(
+                                EventEnvelope(
+                                    seq=0,
+                                    channel="capabilities",
+                                    ticker="",
+                                    ts_utc=self.engine.clock.now_utc()
+                                    or datetime.now(timezone.utc),
+                                    data=next_caps,
+                                )
+                            )
+                            await _invoke_callback(on_update, [])
+
+                    caps_task = asyncio.create_task(_refresh_capabilities_loop())
+
                 try:
                     while not stop_event.is_set():
                         if msg_task is None:
@@ -399,6 +469,10 @@ class RelayLiveFeed:
                         signals = self.engine.on_event(env)
                         await _invoke_callback(on_update, signals)
                 finally:
+                    if caps_task is not None:
+                        if not caps_task.done():
+                            caps_task.cancel()
+                        await asyncio.gather(caps_task, return_exceptions=True)
                     if msg_task is not None:
                         if not msg_task.done():
                             msg_task.cancel()
@@ -549,6 +623,7 @@ class ParquetReplayFeed:
         self._loaded = False
         self._globs: dict[str, str | None] = {}
         self.first_ws_ts: datetime | None = None
+        self._first_price_ws_by_ticker: dict[str, datetime] = {}
         self.last_event_ts: datetime | None = None
         self.cursor_ts: datetime | None = None
         self.events_processed: int = 0
@@ -624,28 +699,44 @@ class ParquetReplayFeed:
     def _discover_time_bounds(self, con: duckdb.DuckDBPyConnection) -> None:
         ws_mins: list[datetime] = []
         all_maxs: list[datetime] = []
+        self._first_price_ws_by_ticker.clear()
         tk_list = list(self.tickers)
         ph = self._ticker_placeholders()
 
+        def _record_ticker_min(raw_tk: Any, raw_min: Any) -> None:
+            if raw_tk is None or raw_min is None:
+                return
+            norm_tk = str(raw_tk).strip().upper()
+            ts_min = parse_utc_ts(raw_min)
+            prev = self._first_price_ws_by_ticker.get(norm_tk)
+            if prev is None or ts_min < prev:
+                self._first_price_ws_by_ticker[norm_tk] = ts_min
+
         idx_g = self._globs.get("ws_index_price")
         if idx_g and tk_list:
-            row = con.execute(
-                f"SELECT MIN(as_of), MAX(as_of) FROM read_parquet(?) WHERE ticker IN ({ph})",
+            rows = con.execute(
+                f"SELECT ticker, MIN(as_of), MAX(as_of) FROM read_parquet(?) WHERE ticker IN ({ph}) GROUP BY ticker",
                 [idx_g, *tk_list],
-            ).fetchone()
-            if row and row[0] is not None:
-                ws_mins.append(parse_utc_ts(row[0]))
-                all_maxs.append(parse_utc_ts(row[1]))
+            ).fetchall()
+            for raw_tk, mn, mx in rows:
+                if mn is not None:
+                    ws_mins.append(parse_utc_ts(mn))
+                    _record_ticker_min(raw_tk, mn)
+                if mx is not None:
+                    all_maxs.append(parse_utc_ts(mx))
 
         tr_g = self._globs.get("ws_stock_trades")
         if tr_g and tk_list:
-            row = con.execute(
-                f"SELECT MIN(reported_at), MAX(reported_at) FROM read_parquet(?) WHERE ticker IN ({ph})",
+            rows = con.execute(
+                f"SELECT ticker, MIN(reported_at), MAX(reported_at) FROM read_parquet(?) WHERE ticker IN ({ph}) GROUP BY ticker",
                 [tr_g, *tk_list],
-            ).fetchone()
-            if row and row[0] is not None:
-                ws_mins.append(parse_utc_ts(row[0]))
-                all_maxs.append(parse_utc_ts(row[1]))
+            ).fetchall()
+            for raw_tk, mn, mx in rows:
+                if mn is not None:
+                    ws_mins.append(parse_utc_ts(mn))
+                    _record_ticker_min(raw_tk, mn)
+                if mx is not None:
+                    all_maxs.append(parse_utc_ts(mx))
 
         fl_g = self._globs.get("ws_flow")
         if fl_g:
@@ -675,9 +766,10 @@ class ParquetReplayFeed:
         ph = self._ticker_placeholders()
         params: list[Any] = [bars_g, *self.tickers]
         where_ws = ""
-        if self.first_ws_ts is not None:
+        if all(tk in self._first_price_ws_by_ticker for tk in self.tickers):
+            max_tk_ws = max(self._first_price_ws_by_ticker[tk] for tk in self.tickers)
             where_ws = " AND bar_at < ?"
-            params.append(_to_naive_utc(self.first_ws_ts))
+            params.append(_to_naive_utc(max_tk_ws))
 
         rows = con.execute(
             f"""
@@ -689,11 +781,19 @@ class ParquetReplayFeed:
             params,
         ).fetchall()
 
+        seen: set[tuple[str, datetime]] = set()
         for tk, bar_at, o, h, l_px, c, vol in rows:
             if bar_at is None or o is None or h is None or l_px is None or c is None:
                 continue
             b_start = parse_utc_ts(bar_at)
             norm_tk = str(tk).strip().upper()
+            tk_first_ws = self._first_price_ws_by_ticker.get(norm_tk)
+            if tk_first_ws is not None and b_start >= tk_first_ws:
+                continue
+            dedup_key = (norm_tk, b_start)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
             self._warmup_bars.setdefault(norm_tk, []).append(
                 OhlcBar(
                     bar_start_utc=b_start,
@@ -722,6 +822,15 @@ class ParquetReplayFeed:
             for tk, polled_at, data in rows:
                 if not isinstance(data, dict):
                     continue
+                # Skip stale previous-session heatmaps (e.g. yesterday 15:55 ET polled at 09:30:25 ET)
+                # so they cannot trigger a backward session rollover in GreekSurfaceEngine during replay.
+                gen_raw = data.get("generated_at") or data.get("source_at")
+                if gen_raw is not None:
+                    try:
+                        if parse_utc_ts(gen_raw).astimezone(ET_ZONE).date().isoformat() < self.session_date:
+                            continue
+                    except ValueError:
+                        pass
                 raw_ts = polled_at or data.get("generated_at")
                 if raw_ts is None:
                     continue
@@ -769,6 +878,15 @@ class ParquetReplayFeed:
             for tk, polled_at, data in rows:
                 if not isinstance(data, dict):
                     continue
+                # Skip stale previous-session heatmaps (e.g. yesterday 15:55 ET polled at 09:30:25 ET)
+                # so they cannot trigger a backward session rollover in GreekSurfaceEngine during replay.
+                gen_raw = data.get("generated_at") or data.get("source_at")
+                if gen_raw is not None:
+                    try:
+                        if parse_utc_ts(gen_raw).astimezone(ET_ZONE).date().isoformat() < self.session_date:
+                            continue
+                    except ValueError:
+                        pass
                 raw_ts = polled_at or data.get("generated_at")
                 if raw_ts is None:
                     continue
