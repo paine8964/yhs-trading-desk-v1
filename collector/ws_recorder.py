@@ -91,6 +91,9 @@ class DualWsRecorder:
         # [Change 2026-12-17 | RTH index-price silence watchdog]
         # Tracks monotonic time of last index-price frame on the current WS[market] connection.
         self._last_index_price_mono: float = time.monotonic()
+        # [Change 2026-12-19 | RTH flow silence watchdog]
+        # Tracks monotonic time of last accepted flow record on the current WS[flow] connection.
+        self._last_flow_mono: float = time.monotonic()
 
     async def _get_fresh_stream_credentials(self) -> tuple[str, str, str]:
         """Fetch a fresh 10-min stream token using YHS_WS_API_KEY (0 quota units)."""
@@ -192,6 +195,8 @@ class DualWsRecorder:
                 self._option_quotes_session_date = None
                 self._option_quotes_last_emit_mono.clear()
                 self._last_index_price_mono = time.monotonic()
+            else:
+                self._last_flow_mono = time.monotonic()
 
             while not stop_event.is_set():
                 # [Change 2026-12-17 | RTH index-price silence watchdog]
@@ -217,6 +222,28 @@ class DualWsRecorder:
                             "(>= %.1fs); forcing reconnect to recover upstream subscription",
                             silent_sec,
                             self._config.index_price_silence_timeout_sec,
+                        )
+                        return
+                # [Change 2026-12-19 | RTH flow silence watchdog]
+                # Reason: On 2026-12-18 07:38 ET, upstream WS[flow] stopped pushing flow frames
+                # without closing the socket (or while keeping ping/pong alive), causing the entire
+                # RTH session (including all SPX flow) to be missed.
+                # Method: Track monotonic time since last accepted flow record; if silent >= configured
+                # timeout (default 60s) during US RTH, return from _connect_and_consume() so
+                # _run_stream_loop() fetches a fresh token and reconnects WS[flow].
+                elif (
+                    stream_kind == "flow"
+                    and subscribed
+                    and self._config.flow_silence_timeout_sec > 0.0
+                    and is_rth_et()
+                ):
+                    silent_sec = time.monotonic() - self._last_flow_mono
+                    if silent_sec >= self._config.flow_silence_timeout_sec:
+                        logger.warning(
+                            "WS[flow] silent for %.1fs during RTH "
+                            "(>= %.1fs); forcing reconnect to recover upstream subscription",
+                            silent_sec,
+                            self._config.flow_silence_timeout_sec,
                         )
                         return
 
@@ -391,6 +418,7 @@ class DualWsRecorder:
             for item in items:
                 record = self._normalize_flow_record(item, received_at)
                 if record is not None:
+                    self._last_flow_mono = time.monotonic()
                     self._flow_writer.append(record)
                     if self._relay is not None:
                         tk = str(

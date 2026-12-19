@@ -248,3 +248,126 @@ async def test_market_ws_index_price_silence_watchdog_forces_reconnect(
         assert rec.summary_counts()["ws_stock_trades"] == 2
     finally:
         rec._close_writers()
+
+
+@pytest.mark.asyncio
+async def test_flow_rth_silence_watchdog_triggers_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WS[flow] must exit _connect_and_consume when silent during RTH (even if pings arrive)."""
+    import asyncio
+
+    fake_now = [1000.0]
+    monkeypatch.setattr("collector.ws_recorder.time.monotonic", lambda: fake_now[0])
+    monkeypatch.setattr("collector.ws_recorder.is_rth_et", lambda: True)
+
+    class _SilentFlowWs:
+        def __init__(self) -> None:
+            self.subprotocol = "dataplus-v1"
+            self.sent: list[str] = []
+            self.step = 0
+
+        async def __aenter__(self) -> _SilentFlowWs:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def send(self, raw: str) -> None:
+            self.sent.append(raw)
+
+        async def recv(self) -> str:
+            self.step += 1
+            if self.step == 1:
+                return json.dumps({"type": "hello"})
+            # Server only sends pings while flow data is silently stalled past 60s
+            fake_now[0] += 35.0
+            return json.dumps({"type": "ping"})
+
+    ws_mock = _SilentFlowWs()
+    monkeypatch.setattr("collector.ws_recorder.websockets.connect", lambda *a, **kw: ws_mock)
+
+    cfg = _make_config(
+        tmp_path,
+        option_quotes_enabled=False,
+        flow_silence_timeout_sec=60.0,
+    )
+    rec = DualWsRecorder(cfg, _DummyRest())  # type: ignore[arg-type]
+    stop = asyncio.Event()
+    try:
+        await asyncio.wait_for(
+            rec._connect_and_consume("flow", "ws://mock/v1/flow/stream", "tok", stop),
+            timeout=2.0,
+        )
+        assert ws_mock.step == 3
+        assert rec.summary_counts()["ws_flow"] == 0
+    finally:
+        rec._close_writers()
+
+
+@pytest.mark.asyncio
+async def test_flow_rth_silence_watchdog_resets_on_valid_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Valid flow records reset _last_flow_mono so active WS[flow] does not reconnect."""
+    import asyncio
+
+    fake_now = [2000.0]
+    monkeypatch.setattr("collector.ws_recorder.time.monotonic", lambda: fake_now[0])
+    monkeypatch.setattr("collector.ws_recorder.is_rth_et", lambda: True)
+
+    stop = asyncio.Event()
+
+    class _ActiveFlowWs:
+        def __init__(self) -> None:
+            self.subprotocol = "dataplus-v1"
+            self.sent: list[str] = []
+            self.step = 0
+
+        async def __aenter__(self) -> _ActiveFlowWs:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def send(self, raw: str) -> None:
+            self.sent.append(raw)
+
+        async def recv(self) -> str:
+            self.step += 1
+            if self.step == 1:
+                return json.dumps({"type": "hello"})
+            if self.step <= 4:
+                # 40s between valid flow frames (< 60s timeout) -> total 120s elapsed, no reconnect
+                fake_now[0] += 40.0
+                return json.dumps(
+                    {
+                        "channel": "flow",
+                        "data": {
+                            "kind": "order",
+                            "ticker": "SPX",
+                            "premium_usd": 50000,
+                        },
+                    }
+                )
+            stop.set()
+            return json.dumps({"type": "ping"})
+
+    ws_mock = _ActiveFlowWs()
+    monkeypatch.setattr("collector.ws_recorder.websockets.connect", lambda *a, **kw: ws_mock)
+
+    cfg = _make_config(
+        tmp_path,
+        option_quotes_enabled=False,
+        flow_silence_timeout_sec=60.0,
+    )
+    rec = DualWsRecorder(cfg, _DummyRest())  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(
+            rec._connect_and_consume("flow", "ws://mock/v1/flow/stream", "tok", stop),
+            timeout=2.0,
+        )
+        assert ws_mock.step == 5
+        assert rec.summary_counts()["ws_flow"] == 3
+    finally:
+        rec._close_writers()

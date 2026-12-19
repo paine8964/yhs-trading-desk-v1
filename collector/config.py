@@ -141,6 +141,11 @@ class CollectorConfig:
     # stock-trades stays alive. Set either to 0 to disable.
     option_quotes_min_interval_sec: float = 1.0
     index_price_silence_timeout_sec: float = 60.0
+    # [Change 2026-12-19] RTH flow silence watchdog (mirrors index-price watchdog).
+    # Reason: On 2026-12-18 07:38 ET, upstream WS[flow] silently stopped delivering frames
+    # without closing the socket, leaving 0 SPX flow rows for the entire RTH session.
+    # Set FLOW_SILENCE_TIMEOUT_SEC=0 to disable.
+    flow_silence_timeout_sec: float = 60.0
 
     @property
     def all_tickers(self) -> tuple[str, ...]:
@@ -367,6 +372,9 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         ),
         index_price_silence_timeout_sec=_parse_float(
             os.getenv("INDEX_PRICE_SILENCE_TIMEOUT_SEC"), 60.0, 0.0
+        ),
+        flow_silence_timeout_sec=_parse_float(
+            os.getenv("FLOW_SILENCE_TIMEOUT_SEC"), 60.0, 0.0
         ),
     )
 
