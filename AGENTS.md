@@ -27,6 +27,7 @@ Both **Antigravity** and **Codex** collaborate on this repo using isolated `git 
 
 ## Nightwatch (夜航社) Data API & MCP
 
+- **Offline reference** — For Nightwatch fields, parameters, tiers, costs, and sample responses, consult [the local guide](docs/knowledge/08-nightwatch-api.md) and `specs/nightwatch/catalog.json` first. Use the network for live data, current permissions, or unresolved changes.
 - **REST API**: `https://api.yehangshe.com/v1/*` (`GET /v1/discover` for capabilities/quota; `GET /v1/openapi.json` for OpenAPI 3.1 schema).
 - **WebSocket Streams**: `POST /v1/stream/token` (0 units) returns short-lived credentials for:
   - `wss://stream.yehangshe.com/v1/flow/stream` (`flow`)
