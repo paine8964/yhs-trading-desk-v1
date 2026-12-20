@@ -4,7 +4,7 @@
 
 - 双击打开 [离线字段浏览器](index.html)，可以用中文、命令、接口路径或字段反查。筛选 Pro+ 时只显示增量能力。
 - [catalog.json](catalog.json) 供助手与程序查询。根节点 entries 以 operationId 或 ws.频道名索引，fields 用完整路径作键，params 保留名称、位置、必填、类型、枚举与限制，examples 配对请求与精简响应。working_sets 保存本次返回的两份标的清单。
-- [openapi.json](openapi.json) 保存原始公开规范，可核对原始约束和 HTTP 响应。接口声明、实测结果与使用提示分开维护。静态问题优先离线回答，当前行情、最新权限及变化才需要联网。
+- [openapi.json](openapi.json) 保存原始公开规范，可核对原始约束和 HTTP 响应。接口声明、实测结果与使用提示分开维护。项目内所有 Agent 的交互查询优先使用夜航社官方 yehangshe MCP。本快照用于离线查阅和历史示例，不能代表当前权限或行情。
 
 ## 权限与覆盖
 

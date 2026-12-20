@@ -1,3 +1,3 @@
 # Nightwatch API reference
 
-For Nightwatch (夜航社) API questions, look up fields, sample responses, tiers and costs offline first. Follow [the project guide](docs/knowledge/08-nightwatch-api.md) and read `specs/nightwatch/catalog.json` from the repository root. Consult the live service for fresh data, current permissions or unresolved changes.
+For interactive Nightwatch (夜航社) queries, use the official `yehangshe` MCP server first. Follow [AGENTS.md](./AGENTS.md) for tool selection, coverage gaps and the [shared offline reference](./docs/knowledge/08-nightwatch-api.md). Automated collectors use REST and WebSocket directly.

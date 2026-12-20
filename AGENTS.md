@@ -2,7 +2,7 @@
 
 ## Multi-Agent Git Worktree & Isolation Rules
 
-Both **Antigravity** and **Codex** collaborate on this repo using isolated `git worktree` checkouts under `.worktrees/`.
+**Codex and Antigravity share the collaboration rules in this file.** For parallel work, both agents use the version of `AGENTS.md` at the agreed baseline commit and isolated `git worktree` checkouts under `.worktrees/`. Keep changes to these rules here so the two agents follow the same version.
 
 ### Workspace & Branch Layout
 
@@ -20,6 +20,13 @@ Both **Antigravity** and **Codex** collaborate on this repo using isolated `git 
 - **Aligned baseline & atomic commits**: Start parallel tasks from the same `main` commit and commit each completed logical unit on your branch before cross-review.
 - **Single-writer integration**: Only one user-designated agent writes to `.worktrees/integration` at a time. Merge into `main` only after diff review, passing tests, and explicit user approval.
 
+### Optional independent comparison (独立盲测)
+
+- **Off by default.** Enable independent comparison only when the user explicitly names the task and requests it, e.g. “尾盘风险引擎启用独立盲测”. Parallel work or a request for cross-review alone does not enable it. The setting expires with that task.
+- Before implementation, agree on the same baseline commit, specification, input data, output contract, tolerances and evaluation criteria. Share clarifications with both agents. Each implements the task independently.
+- Until both submission commit IDs are frozen, suspend the normal permission to inspect peer work. Do not read the other agent’s files, commits, diffs, logs, outputs or implementation notes. Worktrees share Git history. For enforced blindness, use separate access-controlled environments without peer refs or artifacts. Disclose any exposure before evaluation.
+- Once both IDs are frozen, the user-designated integration owner runs the same tests separately against each commit, checks independent reference cases and records discrepancies before cross-review. Agreement alone does not prove correctness. Keep the usual resource isolation, single-writer and merge approval rules throughout.
+
 ### Runtime & Shared Resource Isolation
 
 - **Ports, logs, & writable state**: Run each worktree's web server on its assigned port (`8000`–`8003`) and isolate writable databases/logs per worktree. Keep `.env` untracked.
@@ -27,12 +34,13 @@ Both **Antigravity** and **Codex** collaborate on this repo using isolated `git 
 
 ## Nightwatch (夜航社) Data API & MCP
 
-- **Offline reference** — For Nightwatch fields, parameters, tiers, costs, and sample responses, consult [the local guide](docs/knowledge/08-nightwatch-api.md) and `specs/nightwatch/catalog.json` first. Use the network for live data, current permissions, or unresolved changes.
+- **Interactive queries** — All project agents use the official Nightwatch MCP server `yehangshe` first. Use `search_datasets` with `detail="shape"` for commands, parameters and response fields, and `discover_datasets` for current permissions, tiers and quota. For actual data, use a dedicated MCP tool or `dataset_query`. Avoid metered data calls for questions the catalog answers.
+- **Coverage and offline use** — If MCP lacks a capability, say so and consult the official documentation or supported REST endpoint as needed. For offline work or historical examples, use the [shared snapshot](docs/knowledge/08-nightwatch-api.md) in `specs/nightwatch/`. Identify its date and never present it as live data. Update this single shared copy when the API changes.
 - **REST API**: `https://api.yehangshe.com/v1/*` (`GET /v1/discover` for capabilities/quota; `GET /v1/openapi.json` for OpenAPI 3.1 schema).
 - **WebSocket Streams**: `POST /v1/stream/token` (0 units) returns short-lived credentials for:
   - `wss://stream.yehangshe.com/v1/flow/stream` (`flow`)
   - `wss://stream.yehangshe.com/v1/stream` (`option-quotes`, `stock-trades`, `index-price`)
-- **MCP Server**: `yehangshe` (`https://mcp.yehangshe.com/mcp`) is configured globally in `~/.gemini/config/mcp_config.json` for interactive AI queries. Automated data collectors must call REST and WebSocket directly rather than MCP.
+- **Official MCP server** — `https://mcp.yehangshe.com/mcp`. Gemini configuration lives in `~/.gemini/config/mcp_config.json`. Automated collectors must call REST and WebSocket directly.
 
 ## Account Limits (Shared Across All 5 API Keys)
 

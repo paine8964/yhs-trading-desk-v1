@@ -35,7 +35,7 @@ yhs-trading-desk/
 ```
 
 ## 5. 夜航社 (Nightwatch) API 硬性工程约束
-开发前优先通过已配置的 `yehangshe` MCP 工具核对 `/v1/` 真实接口与 `snake_case` 字段（详见 [AGENTS.md](./AGENTS.md)）：
+所有 Agent 交互查询优先使用夜航社官方 `yehangshe` MCP，统一遵循 [AGENTS.md](./AGENTS.md)。自动采集仍直接使用 REST 和 WebSocket。
 1. **配额与单流限制**：Pro 套餐月配额 100,000 units（账号下所有 Key 共享配额与限流池）；同账号同一时间只允许 1 个活跃 WebSocket 采集端（Dell 用专用 Key，Mac 开发测试支持 `--test-once` 与 `--rest-only` 模式，盘中严禁抢连 WS）。
 2. **WebSocket 接入规范（0 配额消耗）**：
    - 先调 `POST /v1/stream/token` 换取 10 分钟短期 token；
