@@ -7,11 +7,14 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from collector.config import CollectorConfig
+
+if TYPE_CHECKING:
+    from collector.notifier import DiscordNotifier
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +62,10 @@ class YhsRestClient:
         max_rpm: int = 45,
         max_concurrency: int = 3,
         timeout_sec: float = 30.0,
+        notifier: DiscordNotifier | None = None,
     ) -> None:
         self._config = config
+        self._notifier = notifier
         self._rate_limiter = AsyncRateLimiter(max_requests=max_rpm, window_seconds=60.0)
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._flow_lock = asyncio.Lock()
@@ -219,6 +224,17 @@ class YhsRestClient:
                     wait_sec,
                 )
                 if attempt == max_retries:
+                    if self._notifier is not None:
+                        self._notifier.alert(
+                            f"rest_transport:{path}",
+                            "REST 上游网络/超时故障",
+                            f"`{method} {path}` 重试 {max_retries} 次仍失败。\n报错原因：`{exc_detail}`",
+                            level="error",
+                            fields={
+                                "接口": f"`{method} {path}`",
+                                "剩余配额": str(self.last_quota_remaining),
+                            },
+                        )
                     raise
                 if (
                     isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError))
@@ -251,6 +267,24 @@ class YhsRestClient:
                         self.last_ratelimit_remaining,
                     )
                     await asyncio.sleep(2.0)
+                if (
+                    self._notifier is not None
+                    and self.last_quota_remaining is not None
+                    and not self.is_unlimited_quota()
+                    and self._config.discord_quota_warn_threshold > 0
+                    and self.last_quota_remaining <= self._config.discord_quota_warn_threshold
+                ):
+                    self._notifier.alert(
+                        "rest_quota_low",
+                        "Nightwatch 月度配额告急",
+                        (
+                            f"当前剩余月度配额为 **{self.last_quota_remaining}** units，"
+                            f"已低于预警阈值 {self._config.discord_quota_warn_threshold}。"
+                        ),
+                        level="warning",
+                        fields={"剩余配额": str(self.last_quota_remaining)},
+                        cooldown_sec=21600.0,
+                    )
                 return RestResult(data=payload, not_modified=False, status_code=200)
 
             if status in (202, 429, 503) or status >= 500:
@@ -265,6 +299,18 @@ class YhsRestClient:
                     wait_sec,
                 )
                 if attempt == max_retries:
+                    if self._notifier is not None:
+                        self._notifier.alert(
+                            f"rest_http:{status}:{path}",
+                            f"REST 上游返回 HTTP {status}（重试耗尽）",
+                            f"`{method} {path}` 连续 {max_retries} 次返回 HTTP `{status}`：`{response.text[:250]}`",
+                            level="error",
+                            fields={
+                                "接口": f"`{method} {path}`",
+                                "HTTP 状态": str(status),
+                                "剩余配额": str(self.last_quota_remaining),
+                            },
+                        )
                     response.raise_for_status()
                 await asyncio.sleep(wait_sec)
                 continue
@@ -288,6 +334,14 @@ class YhsRestClient:
                     status,
                     body_preview,
                 )
+                if status in (401, 403) and self._notifier is not None:
+                    self._notifier.alert(
+                        f"rest_auth:{status}",
+                        f"REST API 鉴权/权限错误 (HTTP {status})",
+                        f"`{method} {path}` 返回 HTTP `{status}`：`{body_preview}`",
+                        level="error",
+                        fields={"接口": f"`{method} {path}`", "HTTP 状态": str(status)},
+                    )
             response.raise_for_status()
 
         raise RuntimeError(f"Exhausted retries for {method} {path}")

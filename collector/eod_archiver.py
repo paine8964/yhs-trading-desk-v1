@@ -8,10 +8,13 @@ import logging
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import duckdb
 import httpx
+
+if TYPE_CHECKING:
+    from collector.notifier import DiscordNotifier
 
 from collector.config import (
     EOD_ARCHIVE_TIME,
@@ -42,10 +45,12 @@ class EodArchiver:
         rest_client: YhsRestClient,
         *,
         expirations_provider: Callable[[str], dict[str, set[str]]] | None = None,
+        notifier: DiscordNotifier | None = None,
     ) -> None:
         self._config = config
         self._rest = rest_client
         self._expirations_provider = expirations_provider
+        self._notifier = notifier
         self._completed_dates: set[str] = set()
         self._history_1m_tier_latched: bool = False
         self._history_1m_quota_paused: bool = False
@@ -104,8 +109,16 @@ class EodArchiver:
                     self._completed_dates.add(session_date)
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
                     logger.exception("EOD archive failed for %s", session_date)
+                    if self._notifier is not None:
+                        self._notifier.alert(
+                            f"eod_archive_fail:{session_date}",
+                            f"盘后 EOD 归档失败 ({session_date})",
+                            f"归档过程抛出异常：`{type(exc).__name__}: {exc}`（5 分钟后自动重试）",
+                            level="error",
+                            fields={"交易日": f"`{session_date}`"},
+                        )
                     # Wait 5 minutes before retrying on failure
                     try:
                         await asyncio.wait_for(stop_event.wait(), timeout=300.0)
@@ -160,7 +173,78 @@ class EodArchiver:
             self._config.parquet_layout,
             self._rest.last_quota_remaining,
         )
+        if self._notifier is not None and self._notifier.enabled:
+            await self._send_eod_quality_summary(target_date, archived_items)
         return parquet_files
+
+    async def _send_eod_quality_summary(
+        self, session_date: str, archived_items: list[tuple[str, Path]]
+    ) -> None:
+        """Inspect archived core Parquet streams and send daily EOD health card to Discord."""
+        assert self._notifier is not None
+        by_stream = {stream: path for stream, path in archived_items}
+
+        def _count_rows(stream: str, ticker: str | None = None) -> int:
+            path = by_stream.get(stream)
+            if path is None or not path.is_file():
+                return 0
+            con = duckdb.connect()
+            try:
+                if ticker is not None:
+                    row = con.execute(
+                        "SELECT count(*) FROM read_parquet(?) WHERE ticker = ?",
+                        [str(path), ticker],
+                    ).fetchone()
+                else:
+                    row = con.execute(
+                        "SELECT count(*) FROM read_parquet(?)",
+                        [str(path)],
+                    ).fetchone()
+                return int(row[0]) if row else 0
+            except Exception:
+                return -1
+            finally:
+                con.close()
+
+        spx_flow = await asyncio.to_thread(_count_rows, "ws_flow", "SPX")
+        spx_idx = await asyncio.to_thread(_count_rows, "ws_index_price", "SPX")
+        opt_quotes = await asyncio.to_thread(_count_rows, "ws_option_quotes", None)
+        bars_1m = await asyncio.to_thread(_count_rows, "rest_bars_1m", "SPX")
+        gex_live = await asyncio.to_thread(_count_rows, "rest_dealer_gex_live", "SPX")
+
+        issues: list[str] = []
+        if spx_flow < 10_000:
+            issues.append(f"`ws_flow` SPX 仅 {spx_flow:,} 行（正常应 > 10,000）")
+        if spx_idx < 10_000:
+            issues.append(f"`ws_index_price` SPX 仅 {spx_idx:,} 行（正常应 > 10,000）")
+        if bars_1m < 300:
+            issues.append(f"`rest_bars_1m` SPX 仅 {bars_1m} 根（正常应 ~390）")
+
+        level = "error" if issues else "ok"
+        title = (
+            f"盘后 EOD 归档数据缺失 ({session_date})"
+            if issues
+            else f"盘后 EOD 归档完成 ({session_date})"
+        )
+        reason = (
+            "检测到以下核心流异常：\n- " + "\n- ".join(issues)
+            if issues
+            else f"共归档 {len(archived_items)} 个数据流，全部核心流完整达标。"
+        )
+        await self._notifier.send_now(
+            title,
+            reason,
+            level=level,
+            fields={
+                "交易日": f"`{session_date}`",
+                "SPX flow": f"{spx_flow:,}",
+                "SPX index": f"{spx_idx:,}",
+                "option_quotes": f"{opt_quotes:,}",
+                "SPX 1m bars": str(bars_1m),
+                "SPX GEX live": str(gex_live),
+                "剩余配额": str(self._rest.last_quota_remaining),
+            },
+        )
 
     async def _backfill_bars_1m(self, session_date: str) -> None:
         writer = JsonlAppender(self._config.data_dir, "rest_bars_1m", flush_every=100)

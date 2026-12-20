@@ -20,6 +20,7 @@ from collector.config import (
 )
 from collector.eod_archiver import EodArchiver
 from collector.intraday_poller import IntradayPoller
+from collector.notifier import DiscordNotifier
 from collector.pro_plus_poller import ProPlusPoller
 from collector.relay import ThinRelayHub
 from collector.ws_recorder import DualWsRecorder
@@ -105,6 +106,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-relay",
         action="store_true",
         help="Disable Thin Relay Data Hub broadcast server.",
+    )
+    parser.add_argument(
+        "--test-discord",
+        action="store_true",
+        help="Send a test alert to DISCORD_WEBHOOK_URL and exit.",
     )
     parser.add_argument(
         "--env",
@@ -237,67 +243,84 @@ async def _run_production(
         config.archive_dir,
     )
 
-    async with YhsRestClient(config) as rest:
-        try:
-            discover = await rest.discover()
-            quota = discover.get("quota", {})
-            logger.info(
-                "Startup /v1/discover OK | monthly_remaining=%s/%s | pro_plus_mode=%s | gex_live=%s | heatmap_live=%s | history_1m=%s",
-                quota.get("monthly_remaining"),
-                quota.get("monthly_limit"),
-                config.pro_plus_mode,
-                rest.is_capability_available("derived.dealer_gex_live"),
-                rest.is_capability_available("derived.dealer_heatmap_live"),
-                rest.is_capability_available("derived.dealer_gex_history_1m"),
-            )
-        except Exception as exc:
-            logger.warning(
-                "Startup /v1/discover failed (%s); continuing with current capability state",
-                exc,
-            )
-
-        pro_plus_poller: ProPlusPoller | None = None
-        archiver: EodArchiver | None = None
-
-        def _capabilities_provider() -> dict[str, Any]:
-            assert pro_plus_poller is not None and archiver is not None
-            return build_capabilities_snapshot(config, rest, pro_plus_poller, archiver)
-
-        relay = (
-            ThinRelayHub(config, capabilities_provider=_capabilities_provider)
-            if relay_active
-            else None
+    notifier = DiscordNotifier(
+        config.discord_webhook_url,
+        default_cooldown_sec=config.discord_alert_cooldown_sec,
+    )
+    if notifier.enabled:
+        logger.info(
+            "Discord Webhook alerting enabled (cooldown=%.0fs, quota_warn<=%d)",
+            config.discord_alert_cooldown_sec,
+            config.discord_quota_warn_threshold,
         )
-        poller = IntradayPoller(config, rest, relay=relay)
-        pro_plus_poller = ProPlusPoller(config, rest, relay=relay)
-        archiver = EodArchiver(
-            config,
-            rest,
-            expirations_provider=pro_plus_poller.get_session_expirations,
-        )
-        tasks = [
-            asyncio.create_task(poller.run(stop_event), name="intraday-poller"),
-            asyncio.create_task(
-                pro_plus_poller.run(stop_event), name="pro-plus-poller"
-            ),
-            asyncio.create_task(archiver.run_scheduler(stop_event), name="eod-archiver"),
-        ]
-        if relay is not None:
-            tasks.append(asyncio.create_task(relay.run(stop_event), name="thin-relay"))
-        if not rest_only:
-            recorder = DualWsRecorder(
+
+    notifier_kw: dict[str, Any] = {"notifier": notifier} if notifier.enabled else {}
+    try:
+        async with YhsRestClient(config, **notifier_kw) as rest:
+            try:
+                discover = await rest.discover()
+                quota = discover.get("quota", {})
+                logger.info(
+                    "Startup /v1/discover OK | monthly_remaining=%s/%s | pro_plus_mode=%s | gex_live=%s | heatmap_live=%s | history_1m=%s",
+                    quota.get("monthly_remaining"),
+                    quota.get("monthly_limit"),
+                    config.pro_plus_mode,
+                    rest.is_capability_available("derived.dealer_gex_live"),
+                    rest.is_capability_available("derived.dealer_heatmap_live"),
+                    rest.is_capability_available("derived.dealer_gex_history_1m"),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Startup /v1/discover failed (%s); continuing with current capability state",
+                    exc,
+                )
+
+            pro_plus_poller: ProPlusPoller | None = None
+            archiver: EodArchiver | None = None
+
+            def _capabilities_provider() -> dict[str, Any]:
+                assert pro_plus_poller is not None and archiver is not None
+                return build_capabilities_snapshot(config, rest, pro_plus_poller, archiver)
+
+            relay = (
+                ThinRelayHub(config, capabilities_provider=_capabilities_provider)
+                if relay_active
+                else None
+            )
+            poller = IntradayPoller(config, rest, relay=relay)
+            pro_plus_poller = ProPlusPoller(config, rest, relay=relay)
+            archiver = EodArchiver(
                 config,
                 rest,
-                relay=relay,
-                spot_callback=pro_plus_poller.on_spot_tick,
+                expirations_provider=pro_plus_poller.get_session_expirations,
+                **notifier_kw,
             )
-            tasks.append(asyncio.create_task(recorder.run(stop_event), name="ws-recorder"))
+            tasks = [
+                asyncio.create_task(poller.run(stop_event), name="intraday-poller"),
+                asyncio.create_task(
+                    pro_plus_poller.run(stop_event), name="pro-plus-poller"
+                ),
+                asyncio.create_task(archiver.run_scheduler(stop_event), name="eod-archiver"),
+            ]
+            if relay is not None:
+                tasks.append(asyncio.create_task(relay.run(stop_event), name="thin-relay"))
+            if not rest_only:
+                recorder = DualWsRecorder(
+                    config,
+                    rest,
+                    relay=relay,
+                    spot_callback=pro_plus_poller.on_spot_tick,
+                    **notifier_kw,
+                )
+                tasks.append(asyncio.create_task(recorder.run(stop_event), name="ws-recorder"))
 
-        try:
-            await asyncio.gather(*tasks)
-        except asyncio.CancelledError:
-            stop_event.set()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                stop_event.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        await notifier.close()
 
     logger.info("YHS Collector shut down cleanly.")
 
@@ -306,6 +329,25 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     config = load_config(args.env)
     setup_logging(config.log_level, config.data_dir)
+
+    if args.test_discord:
+        async def _send_test() -> int:
+            notifier = DiscordNotifier(config.discord_webhook_url)
+            if not notifier.enabled:
+                logger.error("DISCORD_WEBHOOK_URL is not configured in .env")
+                return 2
+            try:
+                ok = await notifier.send_now(
+                    "Discord Webhook 连通性测试",
+                    "如果你看到这条消息，说明 Dell 采集器主动告警通道已配置成功！",
+                    level="ok",
+                    fields={"配置状态": "正常", "交易日": f"`{today_et_str()}`"},
+                )
+                return 0 if ok else 1
+            finally:
+                await notifier.close()
+
+        return asyncio.run(_send_test())
 
     require_ws = not args.rest_only and args.archive_date is None
     require_rest = not (args.archive_date is not None and args.convert_only)

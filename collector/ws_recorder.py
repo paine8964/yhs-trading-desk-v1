@@ -19,6 +19,7 @@ from collector.storage import JsonlAppender
 from collector.yhs_rest import YhsRestClient
 
 if TYPE_CHECKING:
+    from collector.notifier import DiscordNotifier
     from collector.relay import ThinRelayHub
 
 logger = logging.getLogger(__name__)
@@ -69,11 +70,13 @@ class DualWsRecorder:
         rest_client: YhsRestClient,
         relay: ThinRelayHub | None = None,
         spot_callback: Callable[[str, float], None] | None = None,
+        notifier: DiscordNotifier | None = None,
     ) -> None:
         self._config = config
         self._rest = rest_client
         self._relay = relay
         self._spot_callback = spot_callback
+        self._notifier = notifier
         self._index_writer = JsonlAppender(config.data_dir, "ws_index_price")
         self._trades_writer = JsonlAppender(config.data_dir, "ws_stock_trades")
         self._option_quotes_writer = JsonlAppender(config.data_dir, "ws_option_quotes")
@@ -94,6 +97,9 @@ class DualWsRecorder:
         # [Change 2026-12-19 | RTH flow silence watchdog]
         # Tracks monotonic time of last accepted flow record on the current WS[flow] connection.
         self._last_flow_mono: float = time.monotonic()
+        # Consecutive silence watchdog triggers & recent disconnect timestamps (5-min window)
+        self._silence_streak: dict[str, int] = {"market": 0, "flow": 0}
+        self._disconnect_times: dict[str, list[float]] = {"market": [], "flow": []}
 
     async def _get_fresh_stream_credentials(self) -> tuple[str, str, str]:
         """Fetch a fresh 10-min stream token using YHS_WS_API_KEY (0 quota units)."""
@@ -156,6 +162,29 @@ class DualWsRecorder:
                     exc,
                     backoff_sec,
                 )
+                if self._notifier is not None:
+                    now_m = time.monotonic()
+                    hist = [
+                        t
+                        for t in self._disconnect_times.get(stream_kind, [])
+                        if (now_m - t) <= 300.0
+                    ]
+                    hist.append(now_m)
+                    self._disconnect_times[stream_kind] = hist
+                    exc_str = f"{type(exc).__name__}: {exc}"
+                    is_auth = "401" in exc_str or "403" in exc_str
+                    if is_auth or len(hist) >= 3:
+                        self._notifier.alert(
+                            f"ws_disconnect:{stream_kind}",
+                            f"WS[{stream_kind}] 连接频繁断开/鉴权失败",
+                            f"原因：{exc_str}",
+                            level="error",
+                            fields={
+                                "通道": f"`WS[{stream_kind}]`",
+                                "5分钟断开次数": str(len(hist)),
+                                "自动动作": f"{backoff_sec:.0f}s 后自动重连",
+                            },
+                        )
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=backoff_sec)
                 except asyncio.TimeoutError:
@@ -223,6 +252,24 @@ class DualWsRecorder:
                             silent_sec,
                             self._config.index_price_silence_timeout_sec,
                         )
+                        self._silence_streak["market"] = self._silence_streak.get("market", 0) + 1
+                        streak = self._silence_streak["market"]
+                        if self._notifier is not None:
+                            self._notifier.alert(
+                                "ws_silence:market",
+                                "WS[market] index-price 上游静默断流",
+                                (
+                                    f"美东盘中已连续 **{silent_sec:.0f} 秒** 未收到 `index-price` 数据帧"
+                                    "（上游静默停推或连接假死），正在自动换 token 重连。"
+                                ),
+                                level="error" if streak >= 2 else "warning",
+                                fields={
+                                    "通道": "`WS[market] / index-price`",
+                                    "连续触发次数": str(streak),
+                                    "阈值": f"{self._config.index_price_silence_timeout_sec:.0f}s",
+                                },
+                                force=(streak == 2),
+                            )
                         return
                 # [Change 2026-12-19 | RTH flow silence watchdog]
                 # Reason: On 2026-12-18 07:38 ET, upstream WS[flow] stopped pushing flow frames
@@ -245,6 +292,24 @@ class DualWsRecorder:
                             silent_sec,
                             self._config.flow_silence_timeout_sec,
                         )
+                        self._silence_streak["flow"] = self._silence_streak.get("flow", 0) + 1
+                        streak = self._silence_streak["flow"]
+                        if self._notifier is not None:
+                            self._notifier.alert(
+                                "ws_silence:flow",
+                                "WS[flow] 期权流上游静默断流",
+                                (
+                                    f"美东盘中已连续 **{silent_sec:.0f} 秒** 未收到任何有效 `flow` 数据帧"
+                                    "（上游静默停推或连接假死），正在自动换 token 重连。"
+                                ),
+                                level="error" if streak >= 2 else "warning",
+                                fields={
+                                    "通道": "`WS[flow]`",
+                                    "连续触发次数": str(streak),
+                                    "阈值": f"{self._config.flow_silence_timeout_sec:.0f}s",
+                                },
+                                force=(streak == 2),
+                            )
                         return
 
                 try:
@@ -290,6 +355,14 @@ class DualWsRecorder:
                 if msg_type in ("subscribed", "ack", "error", "warning"):
                     log_fn = logger.error if msg_type == "error" else logger.info
                     log_fn("WS[%s] control frame: %s", stream_kind, msg)
+                    if msg_type == "error" and self._notifier is not None:
+                        self._notifier.alert(
+                            f"ws_ctrl_error:{stream_kind}",
+                            f"WS[{stream_kind}] 收到上游错误帧",
+                            f"服务端返回 error 控制帧：`{json.dumps(msg, ensure_ascii=False)[:500]}`",
+                            level="error",
+                            fields={"通道": f"`WS[{stream_kind}]`"},
+                        )
                     continue
 
                 spx_spot = self._handle_data_frame(stream_kind, msg)
@@ -419,6 +492,15 @@ class DualWsRecorder:
                 record = self._normalize_flow_record(item, received_at)
                 if record is not None:
                     self._last_flow_mono = time.monotonic()
+                    if self._silence_streak.get("flow", 0) > 0:
+                        self._silence_streak["flow"] = 0
+                        if self._notifier is not None:
+                            self._notifier.resolve(
+                                "ws_silence:flow",
+                                "WS[flow] 期权流已恢复",
+                                "重连后已重新收到有效 `flow` 数据帧，采集恢复正常。",
+                                fields={"通道": "`WS[flow]`"},
+                            )
                     self._flow_writer.append(record)
                     if self._relay is not None:
                         tk = str(
@@ -483,6 +565,15 @@ class DualWsRecorder:
                 not channel and record.get("ticker") in self._config.index_tickers
             ):
                 self._last_index_price_mono = time.monotonic()
+                if self._silence_streak.get("market", 0) > 0:
+                    self._silence_streak["market"] = 0
+                    if self._notifier is not None:
+                        self._notifier.resolve(
+                            "ws_silence:market",
+                            "WS[market] index-price 已恢复",
+                            "重连后已重新收到 `index-price` 数据帧，采集恢复正常。",
+                            fields={"通道": "`WS[market] / index-price`"},
+                        )
                 self._index_writer.append(record)
                 if self._relay is not None:
                     self._relay.publish("index_price", record, ticker=tk)

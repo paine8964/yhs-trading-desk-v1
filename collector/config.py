@@ -146,6 +146,10 @@ class CollectorConfig:
     # without closing the socket, leaving 0 SPX flow rows for the entire RTH session.
     # Set FLOW_SILENCE_TIMEOUT_SEC=0 to disable.
     flow_silence_timeout_sec: float = 60.0
+    # Discord Webhook proactive alerting (empty URL disables notifications).
+    discord_webhook_url: str = ""
+    discord_alert_cooldown_sec: float = 900.0
+    discord_quota_warn_threshold: int = 10000
 
     @property
     def all_tickers(self) -> tuple[str, ...]:
@@ -375,6 +379,13 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         ),
         flow_silence_timeout_sec=_parse_float(
             os.getenv("FLOW_SILENCE_TIMEOUT_SEC"), 60.0, 0.0
+        ),
+        discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", "").strip(),
+        discord_alert_cooldown_sec=_parse_float(
+            os.getenv("DISCORD_ALERT_COOLDOWN_SEC"), 900.0, 0.0
+        ),
+        discord_quota_warn_threshold=_parse_int(
+            os.getenv("DISCORD_QUOTA_WARN_THRESHOLD"), 10000, 0
         ),
     )
 
