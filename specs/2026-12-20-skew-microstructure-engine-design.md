@@ -7,8 +7,8 @@
   - `core/variance_clock/`（Layer-1 纯 stdlib 独立子包：美东交易日历、日内 U 型密度与 FFF 离线校准、16:00 竞价离散质量、事件跳变方差无模型分离）
   - `core/vol_surface/`（Layer-1 纯 stdlib 独立子包：4 阶盘口清洗与 Hildreth 无套利凸锥投影、Jäckel 双模 IV 反推、序列锚定无套利 eSSVI + SVI-JW 后备、含微笑曲率项的 SSR 正则化影子 Greeks、跨平面纯净耦合因子）
   - `core/quote_microstructure/`（Layer-1 纯 stdlib 独立子包：20 日 ToD Vega 点差 MAD 标准分与冷启动守卫、`ws_l1`/`mid_only` 自适应无造数平价楔形、单腿 OOI 与 `SweepFlowVPIN` 双阈值迟滞锁存）
-  - `core/skew_funnel/`（Layer-2 五层过滤筛选漏斗 F0–F4、分层冻结可序列化超参树 `SkewExperimentConfig`、`CoreEngine` 按需插件 `skew_micro`、两阶段特征帧缓存与参数扫描回测器）
-  - `tools/`（`backfill_multiplane_chains.py` 历史多平面期权链按需回补 + `run_skew_sweep.py` 人工批量网格调参 CLI 与逐层漏斗淘汰归因报告）
+  - `core/skew_funnel/`（Layer-2 五层过滤筛选漏斗 F0–F4、零硬编码自描述超参协议 `SkewExperimentConfig` + `ParamControlSpec`、`CoreEngine` 按需插件 `skew_micro`、两阶段特征帧缓存与参数扫描回测器）
+  - `tools/`（`backfill_multiplane_chains.py` 历史多平面期权链按需回补、`run_skew_sweep.py` 批量网格调参 CLI、`build_skew_tuner_report.py` 零 CDN 单文件交互式网页 Switch/Slider 实时调参台）
 
 ---
 
@@ -53,7 +53,13 @@
 - **F3（跨期净方差与幂律偏度确认门）**：SPX 核验剥离事件后的 $R^{IV}_{0/7,clean}$、远期凹度 $\mathcal{K}_{fwd}$、幂律 $M_{SoS}$ 与 $\Delta\widetilde{RR}_{25, 0-30}$ / $\Delta\rho_{0-30}$；个股区分看涨偏度倒挂（$\rho_{7D} > \rho_{call\_pos}$ 且 $\rho_{30D} < \rho_{put\_neg}$）与下行负偏恶化。
 - **F4（做市商净 Gamma 门控与防抖输出门）**：结合注入的 `NetGEX` 符号与实测粘性比楔形 $\Delta SSR_t$ 施加脆弱性放大或正 Gamma 钉住阻尼，经 `debounce_sec` 时间防抖后发射带完整 `FunnelTrace` 的信号。
 
-### 3.2 面向人工调参的两阶段缓存回测实验室
-- **参数树分层**：`SkewExperimentConfig` 下分 **Stage-1 参数**（`ClockParams`, `CleanerParams`, `SurfaceParams`）与 **Stage-2 漏斗参数**（`MicroGateParams`, `SignalFunnelParams`），各自独立计算确定性 SHA-256 指纹。
-- **Stage-1 特征帧缓存**：按 `(session_date, ticker, stage1_hash)` 生成扁平 Parquet 特征帧（保存各平面 eSSVI 参数、净方差、双翼原始 Vega 点差、自适应楔形、单腿 OOI 增量桶、净 GEX），耗时占比 98% 的曲面反推与校准每个 Stage-1 配置仅算一次。
-- **Stage-2 毫秒级网格扫描与归因**：修改 `MicroGateParams` 或 `SignalFunnelParams` 时直接读取 Stage-1 Parquet，严格按滚动因果窗口 `[d-20, d-1]` 计算 ToD 标准分与 VPIN 经验 CDF，输出：① F0–F4 逐层样本存活/淘汰归因表；② 未来 `5m/10m/20m/30m/60m` 标的对数收益、MFE/MAE、已实现波动率及局部 IV 回归统计表；③ 冻结完整实验元数据 JSON 确保 100% 可复现。
+### 3.2 面向人工调参与网页实时交互的两阶段缓存架构
+- **零魔法常数与自描述外部控件协议（`ParamControlSpec`）**：
+  - 引擎内部严禁硬编码阈值、窗口或分支开关；全部显式与潜在可调参数统一收敛至 `SkewExperimentConfig`（含 `ClockParams`、`CleanerParams`、`SurfaceParams`、`MicroGateParams`、`SignalFunnelParams`），支持 `from_overrides(dict)` 外部扁平键值热覆盖与严格边界校验。
+  - 每个参数附带机器可读 `ParamControlSpec(path, stage, tier, widget, default, min_val, max_val, step, options, unit, label_zh, why_tunable_zh, overfit_risk)`，由 `get_tunable_param_schema()` 统一导出 JSON Schema，供网页前端自动渲染 `switch`（开关）、`slider`（连续滑块）、`select`（模式下拉）、`range_slider`（双端区间滑块）及“核心参数 (`core`) / 潜在高阶参数 (`latent`)”折叠抽屉。
+- **Stage-1 特征帧多轨冗余缓存（最大化网页端毫秒级直滑范围）**：
+  - 按 `(session_date, ticker, stage1_hash)` 生成扁平 Parquet 特征帧。除保存各平面 eSSVI 参数外，**同时落盘多轨观测量**：① 原始总方差 $\theta_i$ 与事件方差 $V_{event,i}$、$\tau_{eff,diff}$ 与 $\tau_{365}$；② `25Δ` 主翼与 `10Δ` 深尾双档跨期 $\widetilde{RR}/\widetilde{BF}$ 及双档虚值翼 Vega 点差；③ `"ws_l1"` 微观楔形与 `"mid_only"` 三联备用观测量；④ 先验 SSR 与滚动实测 $\widehat{SSR}_t$；⑤ 含 OI 开仓加权与等权两套单腿流增量。
+  - 由此，原本看似涉及底层结构的 5 项高频消融实验（开关事件方差剥离、切换 `25Δ vs 10Δ` 翼部锚点、切换主翼 vs 深尾点差带、切换 L1 vs 无挂单量备用模式、切换先验 vs 实测 SSR 收缩权重）**全部下沉至 Stage-2，无需重跑 eSSVI 即可在网页端毫秒级实时切换**。
+- **Stage-2 网页实时滑动（`< 30 ms`）与 CLI 网格扫描**：
+  - **CLI 批量扫描（`tools/run_skew_sweep.py`）**：按 `stage1_hash` 自动分组执行笛卡尔网格扫描，严格按因果滚动窗口 `[d-L, d-1]` 计算 ToD 标准分与 VPIN 分位数。
+  - **单文件交互式网页调参台（`tools/build_skew_tuner_report.py`）**：延续仓库零外部 CDN 传统，将指定回测区间预计算的 Stage-1 特征帧与 `get_tunable_param_schema()` 打包为独立 HTML；用户在网页上拨动任何 Stage-2 `Switch`（如逐层开关 F2/F3/F4、切换 L1/备用模式、开关 ToD 去季节性、开关各 RTH 时段）或拖动 `Slider`（Z-score、VPIN 迟滞、$M_{SoS}$、GEX 乘数、防抖与冷却期），浏览器前端即时重算并刷新价格信号点位、F0–F4 逐层淘汰漏斗图与 `5m–60m` 收益/MFE/MAE/IV 回归统计表，并支持一键导出当前调优参数 JSON（亦可对接本地 FastAPI `8002` 端口触发 Stage-1 重算）。
