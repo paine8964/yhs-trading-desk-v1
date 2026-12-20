@@ -44,11 +44,13 @@ class DiscordNotifier:
         default_cooldown_sec: float = 900.0,
         timeout_sec: float = 5.0,
         host_label: str | None = None,
+        error_mention: str = "@everyone",
     ) -> None:
         self._webhook_url = webhook_url.strip()
         self._default_cooldown_sec = max(0.0, float(default_cooldown_sec))
         self._timeout_sec = max(1.0, float(timeout_sec))
         self._host_label = host_label or socket.gethostname()
+        self._error_mention = error_mention.strip()
         self._client: httpx.AsyncClient | None = None
         self._last_sent_mono: dict[str, float] = {}
         self._suppressed_counts: dict[str, int] = {}
@@ -109,7 +111,7 @@ class DiscordNotifier:
                     {"name": str(k), "value": val, "inline": len(val) <= 36}
                 )
 
-        return {
+        payload: dict[str, Any] = {
             "username": "YHS Collector Monitor",
             "embeds": [
                 {
@@ -121,6 +123,10 @@ class DiscordNotifier:
                 }
             ],
         }
+        if level == "error" and self._error_mention:
+            payload["content"] = f"{self._error_mention} 🚨 **{title}**"[:200]
+            payload["allowed_mentions"] = {"parse": ["everyone", "users", "roles"]}
+        return payload
 
     async def _post_payload(self, payload: dict[str, Any]) -> bool:
         if not self.enabled:
@@ -168,7 +174,10 @@ class DiscordNotifier:
         """
         if not self.enabled:
             return False
-        cd = self._default_cooldown_sec if cooldown_sec is None else max(0.0, cooldown_sec)
+        if cooldown_sec is None:
+            cd = min(self._default_cooldown_sec, 300.0) if level == "error" else self._default_cooldown_sec
+        else:
+            cd = max(0.0, cooldown_sec)
         now_mono = time.monotonic()
         last = self._last_sent_mono.get(key)
         if not force and last is not None and (now_mono - last) < cd:

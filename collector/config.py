@@ -150,6 +150,7 @@ class CollectorConfig:
     discord_webhook_url: str = ""
     discord_alert_cooldown_sec: float = 900.0
     discord_quota_warn_threshold: int = 10000
+    discord_error_mention: str = "@everyone"
 
     @property
     def all_tickers(self) -> tuple[str, ...]:
@@ -387,6 +388,7 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
         discord_quota_warn_threshold=_parse_int(
             os.getenv("DISCORD_QUOTA_WARN_THRESHOLD"), 10000, 0
         ),
+        discord_error_mention=os.getenv("DISCORD_ERROR_MENTION", "@everyone").strip(),
     )
 
 

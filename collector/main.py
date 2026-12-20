@@ -246,6 +246,7 @@ async def _run_production(
     notifier = DiscordNotifier(
         config.discord_webhook_url,
         default_cooldown_sec=config.discord_alert_cooldown_sec,
+        error_mention=config.discord_error_mention,
     )
     if notifier.enabled:
         logger.info(

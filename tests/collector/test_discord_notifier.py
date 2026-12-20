@@ -84,9 +84,13 @@ async def test_discord_notifier_cooldown_and_resolve(
     await notifier.close()
     assert len(sent) == 3
     assert "异常预警" in sent[0]["embeds"][0]["title"]
+    assert "content" not in sent[0]
     assert "严重告警" in sent[1]["embeds"][0]["title"]
+    assert "@everyone" in sent[1]["content"]
+    assert sent[1]["allowed_mentions"] == {"parse": ["everyone", "users", "roles"]}
     assert "折叠 1 次" in sent[1]["embeds"][0]["description"]
     assert "恢复/正常" in sent[2]["embeds"][0]["title"]
+    assert "content" not in sent[2]
 
 
 @pytest.mark.asyncio
