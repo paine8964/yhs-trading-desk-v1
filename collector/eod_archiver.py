@@ -23,7 +23,7 @@ from collector.config import (
     now_et,
     today_et_str,
 )
-from collector.storage import JsonlAppender, atomic_copy_file
+from collector.storage import AsyncDiskFlusher, JsonlAppender, atomic_copy_file
 from collector.yhs_rest import YhsRestClient
 
 logger = logging.getLogger(__name__)
@@ -564,6 +564,7 @@ class EodArchiver:
             writer.close()
 
     def _convert_raw_to_parquet(self, session_date: str) -> list[tuple[str, Path]]:
+        AsyncDiskFlusher.flush_all()
         raw_dir = self._config.raw_dir(session_date)
         produced: list[tuple[str, Path]] = []
 
@@ -602,13 +603,14 @@ class EodArchiver:
                 tmp_sql = tmp_dst.as_posix().replace("'", "''")
 
                 try:
-                    if stream_name == "ws_flow":
+                    if stream_name in ("ws_flow", "rest_flow_gapfill"):
                         self._convert_flow_chunked(
                             con,
                             src_sql,
                             tmp_sql,
                             tmp_spill_dir,
                             session_date=session_date,
+                            stream_name=stream_name,
                         )
                     else:
                         self._convert_standard_stream(
@@ -695,6 +697,8 @@ class EodArchiver:
                 "ts_ns",
                 "ts",
                 "timestamp",
+                "quoted_at",
+                "occurred_at",
                 "minute_at",
                 "snapshot_at",
                 "generated_at",
@@ -758,11 +762,12 @@ class EodArchiver:
         work_dir: Path,
         *,
         session_date: str,
+        stream_name: str = "ws_flow",
     ) -> None:
-        """Three-stage low-memory dedup + sorted Parquet V2 write for ws_flow.jsonl."""
+        """Three-stage low-memory dedup + sorted Parquet V2 write for flow JSONL streams."""
         num_buckets = self._config.parquet_flow_buckets
         base_read = self._base_json_read(src_sql)
-        raw_pq = work_dir / "ws_flow_raw.parquet"
+        raw_pq = work_dir / f"{stream_name}_raw.parquet"
         raw_pq_sql = raw_pq.as_posix().replace("'", "''")
 
         # Stage 1: pure line-by-line streaming JSONL -> Snappy Parquet (~100MB RAM)
@@ -785,7 +790,7 @@ class EodArchiver:
             return
 
         # Stage 2: hash-bucketed dedup (each bucket is 1/num_buckets of total RAM)
-        bucket_dir = work_dir / "flow_buckets"
+        bucket_dir = work_dir / f"{stream_name}_buckets"
         bucket_dir.mkdir(parents=True, exist_ok=True)
         bucket_files: list[Path] = []
         for b in range(num_buckets):

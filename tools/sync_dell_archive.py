@@ -111,7 +111,7 @@ def _build_headers(token: str) -> dict[str, str]:
 def fetch_ready_sessions(
     base_url: str,
     *,
-    days: int = 6,
+    days: int = 28,
     settle_min: float = 10.0,
     token: str = "",
     timeout_sec: float = 15.0,
@@ -200,7 +200,7 @@ def sync_once(
     *,
     base_url: str,
     local_archive_root: Path,
-    days: int = 6,
+    days: int = 28,
     settle_min: float = 10.0,
     token: str = "",
     prune: bool = True,
@@ -325,8 +325,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--days",
         type=int,
-        default=6,
-        help="Number of most recent trading days to keep locally (default: 6)",
+        default=28,
+        help="Number of most recent trading days to keep locally (default: 28)",
     )
     parser.add_argument(
         "--settle-min",

@@ -21,7 +21,9 @@ EOD_ARCHIVE_TIME = time(16, 20)
 DEFAULT_INDEX_TICKERS = ("SPX", "VIX")
 DEFAULT_STOCK_TICKERS = ("TSLA", "MU", "BE", "SPY", "QQQ", "DIA", "IWM")
 DEFAULT_POLL_EQUITY_TICKERS = ("TSLA", "MU", "BE")
+DEFAULT_MULTIPLANE_EQUITY_TICKERS = ("TSLA", "MU", "BE")
 DEFAULT_PRO_PLUS_TICKERS = ("SPX", "TSLA")
+DEFAULT_OPTION_QUOTES_3PLANE_COUNTS = (110, 50, 40)
 
 
 def _parse_ticker_list(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -76,6 +78,24 @@ def _clean_key(raw: str | None) -> str:
     if val.startswith("sk_live_replace_"):
         return ""
     return val
+
+
+def _parse_3plane_counts(
+    raw: str | None,
+    default: tuple[int, int, int] = DEFAULT_OPTION_QUOTES_3PLANE_COUNTS,
+) -> tuple[int, int, int]:
+    if raw is None or not raw.strip():
+        return default
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) != 3:
+        return default
+    try:
+        vals = (int(parts[0]), int(parts[1]), int(parts[2]))
+    except ValueError:
+        return default
+    if any(v < 0 for v in vals) or sum(vals) <= 0 or sum(vals) > 200:
+        return default
+    return vals
 
 
 @dataclass(frozen=True)
@@ -151,6 +171,28 @@ class CollectorConfig:
     discord_alert_cooldown_sec: float = 900.0
     discord_quota_warn_threshold: int = 10000
     discord_error_mention: str = "@everyone"
+    # Multi-plane sidecar, 3-plane 5Hz L1 coalescer, subchannel watchdogs & flow gap-fill.
+    multiplane_sidecar_enabled: bool = True
+    multiplane_equity_tickers: tuple[str, ...] = DEFAULT_MULTIPLANE_EQUITY_TICKERS
+    spx_multiplane_page_limit: int = 600
+    equity_multiplane_page_limit: int = 400
+    spx_multiplane_high_quota_sec: int = 300
+    spx_multiplane_cruise_sec: int = 600
+    spx_multiplane_eco_sec: int = 900
+    equity_multiplane_high_quota_sec: int = 720
+    equity_multiplane_cruise_sec: int = 780
+    equity_multiplane_eco_sec: int = 900
+    multiplane_high_quota_threshold: int = 55000
+    multiplane_eco_quota_threshold: int = 25000
+    multiplane_min_quota_reserve: int = 15000
+    option_quotes_3plane_counts: tuple[int, int, int] = DEFAULT_OPTION_QUOTES_3PLANE_COUNTS
+    option_quotes_coalesce_ms: int = 200
+    option_quotes_3plane_recenter_pts: float = 20.0
+    option_quotes_silence_timeout_sec: float = 60.0
+    stock_trades_silence_timeout_sec: float = 120.0
+    flow_gapfill_enabled: bool = True
+    flow_gapfill_max_daily_runs: int = 10
+    flow_gapfill_max_pages: int = 8
 
     @property
     def all_tickers(self) -> tuple[str, ...]:
@@ -389,6 +431,69 @@ def load_config(env_path: Path | None = None) -> CollectorConfig:
             os.getenv("DISCORD_QUOTA_WARN_THRESHOLD"), 10000, 0
         ),
         discord_error_mention=os.getenv("DISCORD_ERROR_MENTION", "@everyone").strip(),
+        multiplane_sidecar_enabled=_parse_bool(
+            os.getenv("MULTIPLANE_SIDECAR_ENABLED"), True
+        ),
+        multiplane_equity_tickers=_parse_ticker_list(
+            os.getenv("MULTIPLANE_EQUITY_TICKERS"),
+            DEFAULT_MULTIPLANE_EQUITY_TICKERS,
+        ),
+        spx_multiplane_page_limit=min(
+            _parse_int(os.getenv("SPX_MULTIPLANE_PAGE_LIMIT"), 600, 1), 1000
+        ),
+        equity_multiplane_page_limit=min(
+            _parse_int(os.getenv("EQUITY_MULTIPLANE_PAGE_LIMIT"), 400, 1), 1000
+        ),
+        spx_multiplane_high_quota_sec=_parse_int(
+            os.getenv("SPX_MULTIPLANE_HIGH_QUOTA_SEC"), 300, 30
+        ),
+        spx_multiplane_cruise_sec=_parse_int(
+            os.getenv("SPX_MULTIPLANE_CRUISE_SEC"), 600, 30
+        ),
+        spx_multiplane_eco_sec=_parse_int(
+            os.getenv("SPX_MULTIPLANE_ECO_SEC"), 900, 60
+        ),
+        equity_multiplane_high_quota_sec=_parse_int(
+            os.getenv("EQUITY_MULTIPLANE_HIGH_QUOTA_SEC"), 720, 60
+        ),
+        equity_multiplane_cruise_sec=_parse_int(
+            os.getenv("EQUITY_MULTIPLANE_CRUISE_SEC"), 780, 60
+        ),
+        equity_multiplane_eco_sec=_parse_int(
+            os.getenv("EQUITY_MULTIPLANE_ECO_SEC"), 900, 60
+        ),
+        multiplane_high_quota_threshold=_parse_int(
+            os.getenv("MULTIPLANE_HIGH_QUOTA_THRESHOLD"), 55000, 0
+        ),
+        multiplane_eco_quota_threshold=_parse_int(
+            os.getenv("MULTIPLANE_ECO_QUOTA_THRESHOLD"), 25000, 0
+        ),
+        multiplane_min_quota_reserve=_parse_int(
+            os.getenv("MULTIPLANE_MIN_QUOTA_RESERVE"), 15000, 0
+        ),
+        option_quotes_3plane_counts=_parse_3plane_counts(
+            os.getenv("OPTION_QUOTES_3PLANE_COUNTS"),
+            DEFAULT_OPTION_QUOTES_3PLANE_COUNTS,
+        ),
+        option_quotes_coalesce_ms=_parse_int(
+            os.getenv("OPTION_QUOTES_COALESCE_MS"), 200, 0
+        ),
+        option_quotes_3plane_recenter_pts=_parse_float(
+            os.getenv("OPTION_QUOTES_3PLANE_RECENTER_PTS"), 20.0, 5.0
+        ),
+        option_quotes_silence_timeout_sec=_parse_float(
+            os.getenv("OPTION_QUOTES_SILENCE_TIMEOUT_SEC"), 60.0, 0.0
+        ),
+        stock_trades_silence_timeout_sec=_parse_float(
+            os.getenv("STOCK_TRADES_SILENCE_TIMEOUT_SEC"), 120.0, 0.0
+        ),
+        flow_gapfill_enabled=_parse_bool(os.getenv("FLOW_GAPFILL_ENABLED"), True),
+        flow_gapfill_max_daily_runs=_parse_int(
+            os.getenv("FLOW_GAPFILL_MAX_DAILY_RUNS"), 10, 0
+        ),
+        flow_gapfill_max_pages=_parse_int(
+            os.getenv("FLOW_GAPFILL_MAX_PAGES"), 8, 1
+        ),
     )
 
 
