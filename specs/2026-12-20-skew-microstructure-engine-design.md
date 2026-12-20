@@ -15,10 +15,15 @@
 ## 1. 意图与架构原则（Intent & Hard Boundaries）
 
 1. **严守夜航社 API 数据实况，零伪造数据**：
-   - **挂单量边界**：仅 WS `ws.option-quotes`（全账户上限 200 合约）携带 `bid_size` / `ask_size`；REST `options.chain_snapshot` 与历史 `options.chain_history` **不含挂单量**。当挂单量缺失时，`cleaner.py` 与 `parity_wedge.py` 必须显式置 `micro_mode="mid_only"`，退化为算术中点 $P_{mid}$ 与双翼点差不对称度 $Z_{spread,P} - Z_{spread,C}$，严禁伪造 `bid_size=1`。
+   - **挂单量边界与三级无造数备用方案（Fallback）**：仅 WS `ws.option-quotes`（全账户上限 200 合约）携带 `bid_size` / `ask_size`；REST `options.chain_snapshot`、历史 `options.chain_history`、全部 `7D/30D` 远端平面及个股期权链**均不含挂单量**。当挂单量缺失（或回测指定 `asymmetry_mode="force_mid_fallback"`）时，严禁伪造 `bid_size=1`，而是自动启用**基于真实价格与成交落点的三联备用判据**：
+     1. **Cremers-Weinbaum (2010) 中点平价基差楔形（`mid_pcp_wedge_z`）**：以同步现货加滚动平滑基差锚定远期 $F_{basis}(t) = S(t) + \mathrm{EMA}(F_{pcp}-S)$，直接由算术中点计算同执行价平价偏离 $(C_{mid}(K,t)-P_{mid}(K,t)) - DF_\tau(F_{basis}(t)-K)$（等价于 $\sigma_{call}^{mid}(K,t)-\sigma_{put}^{mid}(K,t)$），无需挂单量即可捕捉做市商单边上调 Put Ask / 下调 Call Bid 引发的隐含远期倾斜；
+     2. **跨翼点差偏斜与剔除 Delta 后的单边退让度（`spread_asymmetry_z` + `quote_retreat_asym`）**：联合双翼 ToD 点差标准分之差 $Z_{spread,P}^{OTM} - Z_{spread,C}^{OTM}$ 与连续快照间扣除标的位移 $\Delta_{shadow}\Delta F$ 后的单边 Ask 上移占比，直接区分“单边撤单退让”与“事件前双边对称扩点差”；
+     3. **`ws.flow` 扫穿顶层盘口渗透率（`nbbo_penetration_share`）**：利用本机 11 天 `ws_flow` 全量自带的 `avg_fill_usd`、`nbbo_bid_usd`、`nbbo_ask_usd` 与 `side`（`above_ask` / `below_bid` 穿价扫单 vs 价内改善单 PIA），旁证顶层挂单薄度已被实质扫穿。
    - **订单流边界**：`ws.flow` / `flow.trades` 为夜航社聚合单流（经 `FlowAggregateDiffer` 增量去重）。单腿流严格过滤 `kind == "order" and leg_count == 1 and not contains_stock_leg`；使用真实字段 `has_sweep=True` 构造 `SweepFlowVPIN`（不冒充底层交易所逐笔 ISO 条件码）；开仓确定性仅在 `size_greater_than_oi` 时赋硬标记，其余用 `contracts / max(open_interest, 1)` 软权重。
    - **利率、分红与事件方差边界**：无风险利率取 `macro.risk_free_rates(symbol="SOFR")`（百分数除 100）；个股分红取 `stocks.dividends`；个股财报取 `fundamentals.stock_earnings`；宏观事件实盘取 `market.economic_calendar` 盘前归档、历史回测读本地版本化宏观时刻表（因上游该接口仅返回未来日历）；单次事件隐含跳变方差 $\hat{V}_m^e$ 统一由事件前后相邻到期切片总方差阶跃 $\max(w_{post} - w_{pre} - \hat{f}_{diff}(\tau_{post}-\tau_{pre}), 0)$ 无模型提取，严禁手填常数。
-   - **ToD 基线冷启动边界**：`TodBaselineStore` 有效历史无事件交易日数 `< min_tod_sessions`（默认最低 5 日，目标 20 日）时直接返回 `z_spread = None`（F2 状态置 `TOD_WARMUP` 不误报），绝不拿假常数冒充历史分位数。
+   - **ToD 基线冷启动与本机归档质量守卫边界**：
+     - `TodBaselineStore` 有效历史无事件交易日数 `< min_tod_sessions`（默认最低 5 日，目标 20 日）时直接返回 `z_spread = None`（F2 状态置 `TOD_WARMUP` 不误报）；
+     - 针对本机 `data_lake/archive` 实测隐患，F0 加载器必须内置三道防线：① 剔除或回补 `ws_flow` 断流残缺日（如 `2026-12-18` RTH 暴跌 99.3%、`2026-12-15` 残缺），严禁把断流当成零扫单；② 严禁盘中引用当日 `21:20 UTC` 盘后落盘的 `rest_volatility_term`（防未来函数，且 `SPX` 该表不含 `SPXW` 节点）；③ 自动过滤 `ws_option_quotes` 中 `contract_symbol IS NULL` 的脏行并对 `ws_flow` 的 `JSON` 漂移列执行安全类型转换。
 2. **跨平台零新增依赖铁律**：
    - `core/` 保持 **100% 纯 Python 3.11+ 标准库**（`math`, `dataclasses`, `datetime`, `zoneinfo`, `statistics`, `hashlib`, `json`），不引入 `numpy` 或 `scipy`，确保 Dell 8G Windows `.venv` 与 Mac 16G 运行结果逐位一致；
    - Stage-1 特征帧持久化与 Stage-2 千组超参批量扫描直接复用仓库已安装的 `duckdb` 与 `pyarrow`。
