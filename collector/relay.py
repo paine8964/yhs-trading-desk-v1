@@ -20,7 +20,7 @@ import json
 import logging
 import re
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
@@ -34,6 +34,7 @@ from websockets.http11 import Request, Response
 
 from collector.bootstrap_cache import RelayBootstrapCache
 from collector.config import CollectorConfig, is_rth_et, today_et_str
+from collector.storage import AsyncDiskFlusher
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +44,12 @@ SNAPSHOT_CHANNELS = frozenset(
         "dealer_heatmap",
         "chain_greeks",
         "chain_snapshot",
+        "chain_snapshot_multiplane",
         "darkpool_levels",
         "dealer_gex_live",
         "dealer_heatmap_live_gex",
         "dealer_heatmap_live_vex",
+        "macro_ref",
     }
 )
 ALLOWED_TODAY_STREAMS = frozenset(
@@ -59,11 +62,14 @@ ALLOWED_TODAY_STREAMS = frozenset(
         "rest_dealer_heatmap",
         "rest_chain_greeks",
         "rest_chain_snapshot",
+        "rest_chain_snapshot_multiplane",
         "rest_darkpool_levels",
         "rest_dealer_gex_live",
         "rest_dealer_heatmap_live_gex",
         "rest_dealer_heatmap_live_vex",
         "rest_dealer_gex_history_1m",
+        "rest_flow_gapfill",
+        "rest_macro_reference",
     }
 )
 _TODAY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
@@ -75,6 +81,7 @@ def _utc_now_iso() -> str:
 
 def _read_today_tail(jsonl_path: Path, tail_n: int, ticker_filter: str = "") -> str:
     """Read tail_n lines from a daily JSONL file with optional case-insensitive ticker filter."""
+    AsyncDiskFlusher.flush_all()
     if not jsonl_path.exists():
         return ""
     if not ticker_filter:
@@ -104,11 +111,47 @@ def _read_today_tail(jsonl_path: Path, tail_n: int, ticker_filter: str = "") -> 
     return "".join(matched)
 
 
+def _snapshot_subkey(channel: str, data: dict[str, Any]) -> str:
+    if channel == "chain_snapshot_multiplane":
+        return str(data.get("plane_slot") or data.get("expiration") or "").strip()
+    if channel == "macro_ref":
+        return str(data.get("kind") or "default").strip().lower() or "default"
+    return ""
+
+
 @dataclass
 class _ClientSub:
     queue: asyncio.Queue[str]
     channels: frozenset[str]  # empty = all channels
     tickers: frozenset[str]  # empty = all tickers
+    snapshot_lane: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    batch_mode: bool = False
+    client_seq: int = 0
+    client_dropped_frames: int = 0
+    wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def _pop_next_single(sub: _ClientSub) -> str | None:
+    if sub.snapshot_lane:
+        first_key = next(iter(sub.snapshot_lane))
+        return sub.snapshot_lane.pop(first_key)
+    try:
+        return sub.queue.get_nowait()
+    except asyncio.QueueEmpty:
+        return None
+
+
+def _pop_next_batch(sub: _ClientSub, max_items: int = 64) -> list[str]:
+    items: list[str] = []
+    while sub.snapshot_lane and len(items) < max_items:
+        first_key = next(iter(sub.snapshot_lane))
+        items.append(sub.snapshot_lane.pop(first_key))
+    while len(items) < max_items:
+        try:
+            items.append(sub.queue.get_nowait())
+        except asyncio.QueueEmpty:
+            break
+    return items
 
 
 class ThinRelayHub:
@@ -119,13 +162,15 @@ class ThinRelayHub:
         config: CollectorConfig,
         *,
         capabilities_provider: Callable[[], dict[str, Any]] | None = None,
+        notifier: Any = None,
     ) -> None:
         self._config = config
         self._capabilities_provider = capabilities_provider
+        self._notifier = notifier
         self._clients: dict[int, _ClientSub] = {}
         self._next_client_id: int = 1
         self._seq: int = 0
-        self._latest_snapshots: dict[tuple[str, str], dict[str, Any]] = {}
+        self._latest_snapshots: dict[tuple[str, ...], dict[str, Any]] = {}
         self._published_counts: dict[str, int] = {}
         self._dropped_frames: int = 0
         self._bootstrap: RelayBootstrapCache | None = (
@@ -157,8 +202,13 @@ class ThinRelayHub:
         }
         self._published_counts[channel] = self._published_counts.get(channel, 0) + 1
 
-        if channel in SNAPSHOT_CHANNELS and norm_ticker:
-            self._latest_snapshots[(channel, norm_ticker)] = envelope
+        is_snapshot = channel in SNAPSHOT_CHANNELS
+        subkey = _snapshot_subkey(channel, data) if is_snapshot else ""
+        if is_snapshot:
+            if subkey:
+                self._latest_snapshots[(channel, norm_ticker, subkey)] = envelope
+            elif norm_ticker:
+                self._latest_snapshots[(channel, norm_ticker)] = envelope
 
         if self._bootstrap is not None:
             try:
@@ -189,16 +239,34 @@ class ThinRelayHub:
             return
 
         for sub in matching_subs:
+            if is_snapshot and (norm_ticker or subkey):
+                sub.snapshot_lane[(channel, norm_ticker, subkey)] = encoded
+                sub.wakeup.set()
+                continue
             if sub.queue.full():
                 try:
                     sub.queue.get_nowait()
                     self._dropped_frames += 1
+                    sub.client_dropped_frames += 1
                 except asyncio.QueueEmpty:
                     pass
             try:
                 sub.queue.put_nowait(encoded)
+                sub.wakeup.set()
             except asyncio.QueueFull:
                 self._dropped_frames += 1
+                sub.client_dropped_frames += 1
+            if (
+                self._notifier is not None
+                and sub.client_dropped_frames in (1, 500)
+                and hasattr(self._notifier, "alert")
+            ):
+                self._notifier.alert(
+                    "relay_dropped_frames",
+                    "ThinRelay 下游高频队列发生满溢淘汰",
+                    f"客户端累计淘汰高频流帧 **{self._dropped_frames}** 条（高优 `snapshot_lane` 未受影响）。",
+                    level="warning",
+                )
 
     def _is_authorized(self, request: Request) -> bool:
         expected = self._config.relay_token
@@ -394,6 +462,8 @@ class ThinRelayHub:
             for t in item.split(",")
             if t.strip()
         )
+        batch_raw = query.get("batch", ["0"])[0].strip().lower()
+        batch_mode = batch_raw in ("1", "true", "yes")
 
         client_id = self._next_client_id
         self._next_client_id += 1
@@ -401,15 +471,17 @@ class ThinRelayHub:
             queue=asyncio.Queue(maxsize=self._config.relay_queue_size),
             channels=ch_filter,
             tickers=tk_filter,
+            batch_mode=batch_mode,
         )
         self._clients[client_id] = sub
         peer = ws.remote_address
         logger.info(
-            "Relay client #%d connected from %s (channels=%s, tickers=%s, total=%d)",
+            "Relay client #%d connected from %s (channels=%s, tickers=%s, batch=%s, total=%d)",
             client_id,
             peer,
             sorted(ch_filter) or "ALL",
             sorted(tk_filter) or "ALL",
+            batch_mode,
             len(self._clients),
         )
 
@@ -423,6 +495,7 @@ class ThinRelayHub:
                         "client_id": client_id,
                         "session_date": today_et_str(),
                         "snapshots_cached": len(self._latest_snapshots),
+                        "batch_mode": batch_mode,
                     },
                 },
                 ensure_ascii=False,
@@ -430,9 +503,38 @@ class ThinRelayHub:
             await ws.send(hello)
 
             while True:
+                if sub.batch_mode:
+                    batch = _pop_next_batch(sub, max_items=64)
+                    if batch:
+                        sub.client_seq += len(batch)
+                        wire = (
+                            '{"channel":"relay_batch","client_seq":'
+                            + str(sub.client_seq)
+                            + ',"client_dropped_frames":'
+                            + str(sub.client_dropped_frames)
+                            + ',"frames":['
+                            + ",".join(batch)
+                            + "]}"
+                        )
+                        await ws.send(wire)
+                        continue
+                else:
+                    msg = _pop_next_single(sub)
+                    if msg is not None:
+                        sub.client_seq += 1
+                        if msg.endswith("}"):
+                            wire = (
+                                f'{msg[:-1]},"client_seq":{sub.client_seq},'
+                                f'"client_dropped_frames":{sub.client_dropped_frames}}}'
+                            )
+                        else:
+                            wire = msg
+                        await ws.send(wire)
+                        continue
+
+                sub.wakeup.clear()
                 try:
-                    msg = await asyncio.wait_for(sub.queue.get(), timeout=20.0)
-                    await ws.send(msg)
+                    await asyncio.wait_for(sub.wakeup.wait(), timeout=20.0)
                 except asyncio.TimeoutError:
                     hb = json.dumps(
                         {

@@ -355,6 +355,16 @@ class _SpatialFieldPlugin:
 class CoreEngine:
     """Thread-safe causal analytics runtime decoupling Live/Replay feeds from Layer-1 plugins."""
 
+    _SHADOW_SIDECAR_CHANNELS: frozenset[str] = frozenset(
+        {
+            "option_quotes_batch",
+            "chain_snapshot_multiplane",
+            "flow_gapfill",
+            "macro_ref",
+            "flow_shadow",
+        }
+    )
+
     def __init__(
         self,
         *,
@@ -362,9 +372,14 @@ class CoreEngine:
         enable_spatial_field_overlay: bool = False,
         enable_flow_ladder: bool = True,
         enable_greek_surface: bool = True,
+        include_skew_micro: bool = False,
+        skew_config: Any = None,
     ) -> None:
         self._lock = threading.RLock()
         self._enable_flow_ladder = bool(enable_flow_ladder)
+        self._include_skew_micro = bool(include_skew_micro)
+        self._skew_config = skew_config
+        self.skew_micro: Any = None
         self.clock = CausalClock()
         self.bars = MultiTfBarAggregator()
         self.vwap = SpxVwapCalculator()
@@ -761,6 +776,15 @@ class CoreEngine:
             norm_ticker = str(data.get("ticker") or "").strip().upper()
         env_ts = _safe_parse_ts(env.ts_utc) or self.clock.now_utc()
         if env_ts is None:
+            return []
+
+        if channel in self._SHADOW_SIDECAR_CHANNELS:
+            if self.skew_micro is not None and hasattr(
+                self.skew_micro, "on_sidecar_event"
+            ):
+                return self.skew_micro.on_sidecar_event(
+                    channel, norm_ticker, data, env_ts
+                )
             return []
 
         event_ts = _extract_channel_ts(channel, env_ts, data)

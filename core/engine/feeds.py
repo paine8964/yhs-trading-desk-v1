@@ -7,6 +7,7 @@ import heapq
 import inspect
 import json
 import logging
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from operator import itemgetter
@@ -20,6 +21,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from core.engine.clock import ET_ZONE
+from core.engine.dedup import FlowAggregateDiffer
 from core.engine.runtime import CoreEngine
 from core.engine.schemas import EventEnvelope, OhlcBar, SignalEvent, parse_utc_ts
 
@@ -54,8 +56,45 @@ DEFAULT_LIVE_CHANNELS: tuple[str, ...] = (
     "capabilities",
 )
 
+SHADOW_LIVE_CHANNELS: tuple[str, ...] = (
+    *DEFAULT_LIVE_CHANNELS,
+    "option_quotes_batch",
+    "chain_snapshot_multiplane",
+    "flow_gapfill",
+    "macro_ref",
+)
+
 _IGNORE_WS_CHANNELS = frozenset({"hello", "heartbeat", "ping", "pong", "subscribed", "ack"})
 _PRO_PLUS_WARMUP_CHANNELS = frozenset({"dealer_gex_live", "dealer_heatmap_live_gex"})
+_SHADOW_SNAPSHOT_WARMUP_CHANNELS = frozenset({"chain_snapshot_multiplane", "macro_ref"})
+_OCC_SYMBOL_RE = re.compile(r"^([A-Z]{1,6})\d{6}[CP]\d{8}$")
+_SHADOW_FLOW_COLS: tuple[str, ...] = (
+    "aggregate_id",
+    "kind",
+    "occurred_at",
+    "bucket_end_at",
+    "bucket_start_at",
+    "ticker",
+    "contract_symbol",
+    "expiration",
+    "right",
+    "side",
+    "premium_usd",
+    "contracts",
+    "avg_fill_usd",
+    "underlying_price_usd",
+    "min_strike_usd",
+    "max_strike_usd",
+    "min_dte",
+    "has_sweep",
+    "volume_greater_than_oi",
+    "leg_count",
+    "size_greater_than_oi",
+    "open_interest",
+    "contains_stock_leg",
+    "nbbo_bid_usd",
+    "nbbo_ask_usd",
+)
 _MERGE_KEY = itemgetter(0, 1)
 
 
@@ -81,13 +120,21 @@ def _duck_ts_to_utc(val: Any) -> datetime:
         if val.tzinfo is timezone.utc:
             return val
         return val.astimezone(timezone.utc)
+    if isinstance(val, str) and len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        val = val[1:-1]
     return parse_utc_ts(val)
+
+
+def _safe_ts_col_sql(col: str) -> str:
+    return f'TRY_CAST(TRIM(CAST("{col}" AS VARCHAR), \'"\') AS TIMESTAMP)'
 
 
 def _derive_relay_urls(
     hub_url: str,
     tickers: tuple[str, ...],
     channels: tuple[str, ...] = DEFAULT_LIVE_CHANNELS,
+    *,
+    batch_mode: bool = False,
 ) -> tuple[str, str]:
     parsed = urlsplit(hub_url.strip())
     scheme = parsed.scheme.lower()
@@ -109,6 +156,8 @@ def _derive_relay_urls(
         query_dict["tickers"] = [",".join(tickers)]
     if channels and "channels" not in query_dict:
         query_dict["channels"] = [",".join(channels)]
+    if batch_mode and "batch" not in query_dict:
+        query_dict["batch"] = ["1"]
     ws_query = urlencode(query_dict, doseq=True)
 
     ws_url = urlunsplit((ws_scheme, parsed.netloc, ws_path, ws_query, ""))
@@ -123,16 +172,7 @@ def _safe_seq(val: Any) -> int:
         return 0
 
 
-def _parse_ws_envelope(raw_msg: str | bytes) -> EventEnvelope | None:
-    if isinstance(raw_msg, bytes):
-        raw_msg = raw_msg.decode("utf-8", errors="replace")
-    try:
-        msg = json.loads(raw_msg)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(msg, dict):
-        return None
-
+def _dict_to_envelope(msg: dict[str, Any]) -> EventEnvelope | None:
     channel = str(msg.get("channel") or msg.get("type") or "").strip().lower()
     if not channel or channel in _IGNORE_WS_CHANNELS:
         return None
@@ -144,7 +184,6 @@ def _parse_ws_envelope(raw_msg: str | bytes) -> EventEnvelope | None:
         ts_utc = datetime.now(timezone.utc)
 
     seq = _safe_seq(msg.get("seq", 0))
-
     data = msg.get("data")
     if not isinstance(data, dict):
         data = {}
@@ -156,6 +195,40 @@ def _parse_ws_envelope(raw_msg: str | bytes) -> EventEnvelope | None:
         ts_utc=ts_utc,
         data=data,
     )
+
+
+def _parse_ws_frames(raw_msg: str | bytes) -> tuple[list[EventEnvelope], int | None]:
+    if isinstance(raw_msg, bytes):
+        raw_msg = raw_msg.decode("utf-8", errors="replace")
+    try:
+        msg = json.loads(raw_msg)
+    except json.JSONDecodeError:
+        return [], None
+    if not isinstance(msg, dict):
+        return [], None
+
+    dropped_raw = msg.get("client_dropped_frames")
+    client_dropped = _safe_seq(dropped_raw) if dropped_raw is not None else None
+    channel = str(msg.get("channel") or msg.get("type") or "").strip().lower()
+    if channel == "relay_batch":
+        frames = msg.get("frames")
+        if not isinstance(frames, list):
+            return [], client_dropped
+        envs: list[EventEnvelope] = []
+        for item in frames:
+            if isinstance(item, dict):
+                env = _dict_to_envelope(item)
+                if env is not None:
+                    envs.append(env)
+        return envs, client_dropped
+
+    single = _dict_to_envelope(msg)
+    return ([single] if single is not None else []), client_dropped
+
+
+def _parse_ws_envelope(raw_msg: str | bytes) -> EventEnvelope | None:
+    envs, _ = _parse_ws_frames(raw_msg)
+    return envs[0] if envs else None
 
 
 class RelayLiveFeed:
@@ -170,6 +243,8 @@ class RelayLiveFeed:
         primary_ticker: str = "SPX",
         channels: tuple[str, ...] = DEFAULT_LIVE_CHANNELS,
         capabilities_refresh_sec: float = 60.0,
+        batch_mode: bool = False,
+        shadow_warmup: bool = False,
     ) -> None:
         self.hub_url = hub_url
         self.engine = engine
@@ -178,8 +253,10 @@ class RelayLiveFeed:
         self.relay_token = relay_token.strip()
         self.primary_ticker = primary_ticker.strip().upper() or "SPX"
         self.capabilities_refresh_sec = float(capabilities_refresh_sec)
+        self.batch_mode = bool(batch_mode)
+        self.shadow_warmup = bool(shadow_warmup)
         self.ws_url, self.http_base_url = _derive_relay_urls(
-            hub_url, self.tickers, self.channels
+            hub_url, self.tickers, self.channels, batch_mode=self.batch_mode
         )
 
     async def _fetch_bootstrap_and_snapshots(
@@ -231,8 +308,13 @@ class RelayLiveFeed:
         return None
 
     async def _fetch_pro_plus_snapshots(
-        self, client: httpx.AsyncClient
+        self, client: httpx.AsyncClient, *, include_shadow_sidecars: bool = False
     ) -> list[dict[str, Any]]:
+        allowed = (
+            _PRO_PLUS_WARMUP_CHANNELS | _SHADOW_SNAPSHOT_WARMUP_CHANNELS
+            if include_shadow_sidecars
+            else _PRO_PLUS_WARMUP_CHANNELS
+        )
         try:
             resp = await client.get("/snapshots")
             if resp.status_code == 200:
@@ -246,11 +328,112 @@ class RelayLiveFeed:
                         .strip()
                         .lower()
                         .replace("-", "_")
-                        in _PRO_PLUS_WARMUP_CHANNELS
+                        in allowed
                     ]
         except (httpx.HTTPError, ValueError):
             pass
         return []
+
+    async def _catchup_today_shadow_flow(
+        self, http_client: httpx.AsyncClient, session_date: str | None = None
+    ) -> int:
+        """Warm-start shadow single-leg flow history across configured tickers with FlowAggregateDiffer dedup."""
+        tk_set = set(self.tickers)
+        if not tk_set:
+            return 0
+        date_part = f"&date={session_date}" if session_date else ""
+        date_only_q = f"?date={session_date}&tail=5000" if session_date else "?tail=5000"
+
+        raw_records: list[tuple[datetime, str, dict[str, Any]]] = []
+
+        def _collect_lines(text: str, default_tk: str = "") -> None:
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                tk = (
+                    str(
+                        obj.get("ticker")
+                        or obj.get("underlying_symbol")
+                        or obj.get("underlying")
+                        or default_tk
+                    )
+                    .strip()
+                    .upper()
+                )
+                if not tk or tk not in tk_set:
+                    continue
+                raw_ts = (
+                    obj.get("occurred_at")
+                    or obj.get("bucket_end_at")
+                    or obj.get("bucket_start_at")
+                    or obj.get("_received_at")
+                )
+                try:
+                    ts_utc = parse_utc_ts(raw_ts) if raw_ts is not None else None
+                except ValueError:
+                    ts_utc = None
+                if ts_utc is None:
+                    continue
+                raw_records.append((ts_utc, tk, obj))
+
+        for tk in self.tickers:
+            try:
+                resp = await http_client.get(
+                    f"/today/ws_flow?ticker={tk}&tail=20000{date_part}",
+                    timeout=5.0,
+                )
+                if resp.status_code == 200 and resp.text:
+                    _collect_lines(resp.text, default_tk=tk)
+            except Exception:
+                continue
+
+        try:
+            gf_resp = await http_client.get(
+                f"/today/rest_flow_gapfill{date_only_q}", timeout=5.0
+            )
+            if gf_resp.status_code == 200 and gf_resp.text:
+                _collect_lines(gf_resp.text)
+        except Exception:
+            pass
+
+        if not raw_records:
+            return 0
+
+        raw_records.sort(key=itemgetter(0))
+        differ = FlowAggregateDiffer(max_size=50_000)
+        applied = 0
+        for ts_utc, tk, obj in raw_records:
+            agg_id = str(obj.get("aggregate_id") or "").strip()
+            if agg_id:
+                try:
+                    contracts = max(0, int(obj.get("contracts") or 0))
+                except (TypeError, ValueError):
+                    contracts = 0
+                try:
+                    prem = max(0.0, float(obj.get("premium_usd") or 0.0))
+                except (TypeError, ValueError):
+                    prem = 0.0
+                dc, dp = differ.diff(agg_id, contracts, prem, ts_utc.timestamp())
+                if dc == 0 and dp == 0.0:
+                    continue
+            self.engine.on_event(
+                EventEnvelope(
+                    seq=0,
+                    channel="flow_shadow",
+                    ticker=tk,
+                    ts_utc=ts_utc,
+                    data=obj,
+                )
+            )
+            applied += 1
+        return applied
 
     async def _consume_once(
         self,
@@ -292,9 +475,9 @@ class RelayLiveFeed:
                             if recv_task in done:
                                 raw = recv_task.result()
                                 recv_task = None
-                                env = _parse_ws_envelope(raw)
-                                if env is not None:
-                                    buffered.append(env)
+                                envs, _ = _parse_ws_frames(raw)
+                                if envs:
+                                    buffered.extend(envs)
                     finally:
                         if recv_task is not None and not recv_task.done():
                             recv_task.cancel()
@@ -355,21 +538,27 @@ class RelayLiveFeed:
                     )
 
                 pro_plus_snaps = (
-                    await self._fetch_pro_plus_snapshots(http_client)
+                    await self._fetch_pro_plus_snapshots(
+                        http_client, include_shadow_sidecars=self.shadow_warmup
+                    )
                     if mode == "bootstrap"
                     else []
                 )
                 if pro_plus_snaps:
+                    def _warmup_prio(ch_raw: Any) -> int:
+                        ch_norm = str(ch_raw or "").strip().lower().replace("-", "_")
+                        if ch_norm == "macro_ref":
+                            return -2
+                        if ch_norm == "chain_snapshot_multiplane":
+                            return -1
+                        if ch_norm == "dealer_heatmap_live_gex":
+                            return 0
+                        return 1
+
                     ordered_pp = sorted(
                         pro_plus_snaps,
                         key=lambda item: (
-                            0
-                            if str(item.get("channel") or "")
-                            .strip()
-                            .lower()
-                            .replace("-", "_")
-                            == "dealer_heatmap_live_gex"
-                            else 1,
+                            _warmup_prio(item.get("channel")),
                             _safe_seq(item.get("seq")),
                         ),
                     )
@@ -400,10 +589,31 @@ class RelayLiveFeed:
                         )
                         cutover_signals.extend(self.engine.on_event(env))
 
+                shadow_warmed = 0
+                if self.shadow_warmup:
+                    warm_date = (
+                        (str(payload.get("session_date") or "").strip() or None)
+                        if isinstance(payload, dict)
+                        else (
+                            str(caps.get("session_date") or "").strip() or None
+                            if isinstance(caps, dict)
+                            else None
+                        )
+                    )
+                    shadow_warmed = await self._catchup_today_shadow_flow(
+                        http_client, warm_date
+                    )
+
                 for env in buffered:
                     cutover_signals.extend(self.engine.on_event(env))
 
-                if mode != "none" or caps is not None or pro_plus_snaps or buffered:
+                if (
+                    mode != "none"
+                    or caps is not None
+                    or pro_plus_snaps
+                    or shadow_warmed > 0
+                    or buffered
+                ):
                     await _invoke_callback(on_update, cutover_signals)
 
                 stop_wait_task = asyncio.create_task(stop_event.wait())
@@ -451,6 +661,7 @@ class RelayLiveFeed:
 
                     caps_task = asyncio.create_task(_refresh_capabilities_loop())
 
+                last_client_dropped = 0
                 try:
                     while not stop_event.is_set():
                         if msg_task is None:
@@ -463,10 +674,24 @@ class RelayLiveFeed:
                             break
                         raw_msg = msg_task.result()
                         msg_task = None
-                        env = _parse_ws_envelope(raw_msg)
-                        if env is None:
+                        envs, client_dropped = _parse_ws_frames(raw_msg)
+                        if (
+                            client_dropped is not None
+                            and client_dropped > last_client_dropped
+                        ):
+                            delta_drops = client_dropped - last_client_dropped
+                            last_client_dropped = client_dropped
+                            logger.warning(
+                                "RelayLiveFeed detected %d dropped stream frame(s) on hub queue (total=%d); snapshot_lane remains lossless",
+                                delta_drops,
+                                client_dropped,
+                            )
+                        if not envs:
                             continue
-                        signals = self.engine.on_event(env)
+                        if len(envs) == 1:
+                            signals = self.engine.on_event(envs[0])
+                        else:
+                            signals = self.engine.on_events(envs)
                         await _invoke_callback(on_update, signals)
                 finally:
                     if caps_task is not None:
@@ -598,6 +823,7 @@ class ParquetReplayFeed:
         con: duckdb.DuckDBPyConnection | None = None,
         duck_lock: threading.RLock | None = None,
         include_pro_plus: bool = True,
+        include_shadow_sidecars: bool = False,
     ) -> None:
         self.archive_root = Path(archive_root)
         self.engine = engine
@@ -605,6 +831,7 @@ class ParquetReplayFeed:
         self.tickers = tuple(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))
         self._chunk_minutes = max(1, int(chunk_minutes))
         self.include_pro_plus = bool(include_pro_plus)
+        self.include_shadow_sidecars = bool(include_shadow_sidecars)
 
         self._owns_con = con is None
         if con is None:
@@ -633,6 +860,12 @@ class ParquetReplayFeed:
         self._warmup_idx: dict[str, int] = {}
         self._rest_events: list[tuple[datetime, int, str, str, dict[str, Any]]] = []
         self._rest_idx: int = 0
+        self._parquet_cols: dict[str, frozenset[str]] = {}
+        self._parquet_col_types: dict[str, dict[str, str]] = {}
+        self._shadow_rest_events: list[tuple[datetime, int, str, str, dict[str, Any]]] = []
+        self._shadow_rest_idx: int = 0
+        self._shadow_quote_batches: list[tuple[datetime, str, dict[str, Any]]] = []
+        self._shadow_quotes_idx: int = 0
 
     def __enter__(self) -> ParquetReplayFeed:
         return self
@@ -682,11 +915,55 @@ class ParquetReplayFeed:
                     "rest_dealer_heatmap_live_gex",
                     "rest_dealer_gex_live",
                 )
+            if self.include_shadow_sidecars:
+                streams = streams + (
+                    "ws_option_quotes",
+                    "rest_chain_snapshot_multiplane",
+                    "rest_flow_gapfill",
+                    "rest_macro_reference",
+                )
             self._globs = {s: self._stream_glob(s) for s in streams}
+            self._parquet_cols.clear()
+            self._parquet_col_types.clear()
+            if self.include_shadow_sidecars:
+                for s_name in (
+                    "ws_flow",
+                    "ws_option_quotes",
+                    "rest_chain_snapshot_multiplane",
+                    "rest_flow_gapfill",
+                    "rest_macro_reference",
+                ):
+                    g_path = self._globs.get(s_name)
+                    if g_path:
+                        desc = con.execute(
+                            "DESCRIBE SELECT * FROM read_parquet(?)", [g_path]
+                        ).fetchall()
+                        self._parquet_cols[s_name] = frozenset(
+                            str(r[0]) for r in desc if r and r[0]
+                        )
+                        self._parquet_col_types[s_name] = {
+                            str(r[0]): str(r[1] or "").upper()
+                            for r in desc
+                            if r and r[0]
+                        }
 
             self._discover_time_bounds(con)
             self._load_warmup_bars(con)
             self._load_rest_events(con)
+            if self.include_shadow_sidecars:
+                self._load_shadow_rest_events(con)
+                self._load_shadow_option_quotes(con)
+                if self.last_event_ts is None:
+                    shadow_maxs: list[datetime] = []
+                    if self._shadow_rest_events:
+                        shadow_maxs.append(self._shadow_rest_events[-1][0])
+                    if self._shadow_quote_batches:
+                        shadow_maxs.append(self._shadow_quote_batches[-1][0])
+                    if shadow_maxs:
+                        self.last_event_ts = max(shadow_maxs)
+            else:
+                self._shadow_rest_events.clear()
+                self._shadow_quote_batches.clear()
             self._reset_cursors()
             self._loaded = True
 
@@ -694,6 +971,8 @@ class ParquetReplayFeed:
         self.cursor_ts = None
         self.events_processed = 0
         self._rest_idx = 0
+        self._shadow_rest_idx = 0
+        self._shadow_quotes_idx = 0
         self._warmup_idx = {tk: 0 for tk in self._warmup_bars}
 
     def _discover_time_bounds(self, con: duckdb.DuckDBPyConnection) -> None:
@@ -740,11 +1019,17 @@ class ParquetReplayFeed:
 
         fl_g = self._globs.get("ws_flow")
         if fl_g:
+            fl_ts_expr = (
+                f"COALESCE({_safe_ts_col_sql('occurred_at')}, "
+                f"{_safe_ts_col_sql('bucket_end_at')}, "
+                f"{_safe_ts_col_sql('bucket_start_at')}, "
+                f"{_safe_ts_col_sql('_received_at')})"
+            )
             row = con.execute(
-                """
+                f"""
                 SELECT
-                    MIN(COALESCE(occurred_at, bucket_end_at, bucket_start_at, _received_at)),
-                    MAX(COALESCE(occurred_at, bucket_end_at, bucket_start_at, _received_at))
+                    MIN({fl_ts_expr}),
+                    MAX({fl_ts_expr})
                 FROM read_parquet(?)
                 WHERE ticker = 'SPX'
                 """,
@@ -1030,6 +1315,340 @@ class ParquetReplayFeed:
             self._rest_idx += 1
             yield (ts_utc, prio, ticker, channel, payload)
 
+    def _load_shadow_rest_events(self, con: duckdb.DuckDBPyConnection) -> None:
+        self._shadow_rest_events.clear()
+        tk_set = set(self.tickers)
+
+        mr_g = self._globs.get("rest_macro_reference")
+        mr_cols = self._parquet_cols.get("rest_macro_reference", frozenset())
+        if mr_g and mr_cols:
+            sel = [
+                f'"{c}"' if c in mr_cols else f'NULL AS "{c}"'
+                for c in (
+                    "_polled_at",
+                    "session_date",
+                    "kind",
+                    "ticker",
+                    "as_of_utc",
+                    "payload_json",
+                )
+            ]
+            rows = con.execute(
+                f"SELECT {', '.join(sel)} FROM read_parquet(?)", [mr_g]
+            ).fetchall()
+            for polled_at, sess_d, kind, tk, as_of_utc, payload_json in rows:
+                norm_tk = str(tk or "").strip().upper()
+                if norm_tk and tk_set and norm_tk not in tk_set:
+                    continue
+                raw_ts = polled_at or as_of_utc
+                if raw_ts is None:
+                    continue
+                ts_utc = _duck_ts_to_utc(raw_ts)
+                self._shadow_rest_events.append(
+                    (
+                        ts_utc,
+                        7,
+                        "macro_ref",
+                        norm_tk,
+                        {
+                            "_polled_at": polled_at,
+                            "session_date": sess_d or self.session_date,
+                            "kind": str(kind or "").strip().lower(),
+                            "ticker": norm_tk,
+                            "as_of_utc": as_of_utc,
+                            "payload_json": payload_json,
+                        },
+                    )
+                )
+
+        mp_g = self._globs.get("rest_chain_snapshot_multiplane")
+        mp_cols = self._parquet_cols.get("rest_chain_snapshot_multiplane", frozenset())
+        if mp_g and self.tickers and "ticker" in mp_cols and "data" in mp_cols:
+            ph = self._ticker_placeholders()
+            sel = [
+                f'"{c}"' if c in mp_cols else f'NULL AS "{c}"'
+                for c in (
+                    "ticker",
+                    "_polled_at",
+                    "plane_slot",
+                    "expiration",
+                    "dte_calendar",
+                    "source",
+                    "data",
+                )
+            ]
+            rows = con.execute(
+                f'SELECT {", ".join(sel)} FROM read_parquet(?) WHERE "ticker" IN ({ph})',
+                [mp_g, *self.tickers],
+            ).fetchall()
+            for tk, polled_at, plane_slot, exp, dte_cal, src, data in rows:
+                if not isinstance(data, dict):
+                    continue
+                raw_ts = (
+                    polled_at
+                    or data.get("quote_as_of")
+                    or data.get("snapshot_at")
+                    or data.get("as_of")
+                )
+                if raw_ts is None:
+                    continue
+                ts_utc = _duck_ts_to_utc(raw_ts)
+                norm_tk = str(tk).strip().upper()
+                self._shadow_rest_events.append(
+                    (
+                        ts_utc,
+                        8,
+                        "chain_snapshot_multiplane",
+                        norm_tk,
+                        {
+                            "_polled_at": polled_at,
+                            "ticker": norm_tk,
+                            "plane_slot": plane_slot,
+                            "expiration": exp,
+                            "dte_calendar": dte_cal,
+                            "source": src,
+                            "data": data,
+                        },
+                    )
+                )
+
+        self._shadow_rest_events.sort(key=lambda item: (item[0], item[1]))
+
+    def _load_shadow_option_quotes(self, con: duckdb.DuckDBPyConnection) -> None:
+        self._shadow_quote_batches.clear()
+        oq_g = self._globs.get("ws_option_quotes")
+        oq_cols = self._parquet_cols.get("ws_option_quotes", frozenset())
+        if not oq_g or "contract_symbol" not in oq_cols:
+            return
+        ts_cands = [c for c in ("quoted_at", "_received_at") if c in oq_cols]
+        if not ts_cands:
+            return
+        ts_expr = (
+            f'"{ts_cands[0]}"'
+            if len(ts_cands) == 1
+            else f'COALESCE("{ts_cands[0]}", "{ts_cands[1]}")'
+        )
+        field_names = (
+            "contract_symbol",
+            "quoted_at",
+            "bid_usd",
+            "ask_usd",
+            "mid_usd",
+            "bid_size",
+            "ask_size",
+            "_received_at",
+        )
+        sel = [
+            f'"{c}"' if c in oq_cols else f'NULL AS "{c}"' for c in field_names
+        ]
+        sql = (
+            f"SELECT {', '.join(sel)}, {ts_expr} AS _ev_ts FROM read_parquet(?) "
+            f'WHERE "contract_symbol" IS NOT NULL AND "contract_symbol" != \'\' '
+            f"ORDER BY _ev_ts ASC"
+        )
+        tk_set = set(self.tickers)
+        cur_bucket_id: int | None = None
+        by_tk_rows: dict[str, dict[str, dict[str, Any]]] = {}
+        by_tk_ts: dict[str, datetime] = {}
+
+        def _flush_bucket() -> None:
+            for tk_key in sorted(by_tk_rows):
+                rows_map = by_tk_rows[tk_key]
+                b_ts = by_tk_ts[tk_key]
+                rows_list = list(rows_map.values())
+                self._shadow_quote_batches.append(
+                    (
+                        b_ts,
+                        tk_key,
+                        {
+                            "as_of_utc": b_ts.isoformat(timespec="milliseconds").replace(
+                                "+00:00", "Z"
+                            ),
+                            "count": len(rows_list),
+                            "rows": rows_list,
+                        },
+                    )
+                )
+            by_tk_rows.clear()
+            by_tk_ts.clear()
+
+        for row in con.execute(sql, [oq_g]).fetchall():
+            ev_raw = row[8]
+            if ev_raw is None:
+                continue
+            raw_sym = str(row[0] or "").strip().upper()
+            if raw_sym.startswith("O:"):
+                raw_sym = raw_sym[2:]
+            m = _OCC_SYMBOL_RE.fullmatch(raw_sym)
+            if m is None:
+                continue
+            root = m.group(1)
+            under_tk = "SPX" if root in ("SPX", "SPXW") else root
+            if tk_set and under_tk not in tk_set:
+                continue
+            ts_utc = _duck_ts_to_utc(ev_raw)
+            b_id = int(ts_utc.timestamp() * 1000) // 200
+            if cur_bucket_id is not None and b_id != cur_bucket_id:
+                _flush_bucket()
+            cur_bucket_id = b_id
+            q_rec: dict[str, Any] = {
+                "contract_symbol": raw_sym,
+                "quoted_at": _duck_ts_to_utc(row[1]).isoformat().replace("+00:00", "Z")
+                if row[1] is not None
+                else ts_utc.isoformat().replace("+00:00", "Z"),
+                "bid_usd": row[2],
+                "ask_usd": row[3],
+                "mid_usd": row[4],
+                "bid_size": row[5],
+                "ask_size": row[6],
+            }
+            if row[7] is not None:
+                q_rec["_received_at"] = (
+                    _duck_ts_to_utc(row[7]).isoformat().replace("+00:00", "Z")
+                    if isinstance(row[7], datetime)
+                    else row[7]
+                )
+            by_tk_rows.setdefault(under_tk, {})[raw_sym] = q_rec
+            prev_ts = by_tk_ts.get(under_tk)
+            if prev_ts is None or ts_utc > prev_ts:
+                by_tk_ts[under_tk] = ts_utc
+
+        if by_tk_rows:
+            _flush_bucket()
+        self._shadow_quote_batches.sort(key=itemgetter(0))
+
+    def _iter_chunk_shadow_rest(self, chunk_end: datetime) -> Any:
+        while (
+            self._shadow_rest_idx < len(self._shadow_rest_events)
+            and self._shadow_rest_events[self._shadow_rest_idx][0] <= chunk_end
+        ):
+            ts_utc, prio, channel, ticker, payload = self._shadow_rest_events[
+                self._shadow_rest_idx
+            ]
+            self._shadow_rest_idx += 1
+            yield (ts_utc, prio, ticker, channel, payload)
+
+    def _iter_chunk_shadow_quotes(self, chunk_end: datetime) -> Any:
+        while (
+            self._shadow_quotes_idx < len(self._shadow_quote_batches)
+            and self._shadow_quote_batches[self._shadow_quotes_idx][0] <= chunk_end
+        ):
+            ts_utc, ticker, payload = self._shadow_quote_batches[
+                self._shadow_quotes_idx
+            ]
+            self._shadow_quotes_idx += 1
+            yield (ts_utc, 13, ticker, "option_quotes_batch", payload)
+
+    def _iter_chunk_micro_flow_table(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        stream_name: str,
+        channel_name: str,
+        prio: int,
+        lo_utc: datetime | None,
+        hi_utc: datetime,
+    ) -> Any:
+        fl_g = self._globs.get(stream_name)
+        avail_cols = self._parquet_cols.get(stream_name, frozenset())
+        col_types = self._parquet_col_types.get(stream_name, {})
+        if not fl_g or not self.tickers or "ticker" not in avail_cols:
+            return
+        ts_cols = [
+            _safe_ts_col_sql(c)
+            for c in ("occurred_at", "bucket_end_at", "bucket_start_at", "_received_at")
+            if c in avail_cols
+        ]
+        if not ts_cols:
+            return
+        ts_expr = ts_cols[0] if len(ts_cols) == 1 else f"COALESCE({', '.join(ts_cols)})"
+        sel = [
+            f'"{c}"' if c in avail_cols else f'NULL AS "{c}"'
+            for c in _SHADOW_FLOW_COLS
+        ]
+        json_col_indices = tuple(
+            idx
+            for idx, c in enumerate(_SHADOW_FLOW_COLS)
+            if col_types.get(c) == "JSON"
+        )
+        ph = self._ticker_placeholders()
+        dte_filter = (
+            ' AND COALESCE("min_dte", 0) <= 60' if "min_dte" in avail_cols else ""
+        )
+        hi_naive = _to_naive_utc(hi_utc)
+        if lo_utc is None:
+            sql = (
+                f"SELECT {', '.join(sel)}, {ts_expr} AS _ev_ts FROM read_parquet(?) "
+                f'WHERE "ticker" IN ({ph}){dte_filter} AND {ts_expr} <= ? ORDER BY _ev_ts ASC'
+            )
+            params: list[Any] = [fl_g, *self.tickers, hi_naive]
+        else:
+            sql = (
+                f"SELECT {', '.join(sel)}, {ts_expr} AS _ev_ts FROM read_parquet(?) "
+                f'WHERE "ticker" IN ({ph}){dte_filter} AND {ts_expr} > ? AND {ts_expr} <= ? ORDER BY _ev_ts ASC'
+            )
+            params = [fl_g, *self.tickers, _to_naive_utc(lo_utc), hi_naive]
+
+        utc = timezone.utc
+        n_cols = len(_SHADOW_FLOW_COLS)
+        for row in con.execute(sql, params).fetchall():
+            ev_raw = row[n_cols]
+            if ev_raw is None:
+                continue
+            ts_utc = (
+                ev_raw.replace(tzinfo=utc)
+                if (type(ev_raw) is datetime and ev_raw.tzinfo is None)
+                else _duck_ts_to_utc(ev_raw)
+            )
+            r2 = row[2]
+            if r2 is None:
+                occ_ts = ts_utc
+            elif type(r2) is datetime and r2.tzinfo is None:
+                occ_ts = r2.replace(tzinfo=utc)
+            else:
+                occ_ts = _duck_ts_to_utc(r2)
+            norm_tk = str(row[5] or "SPX").strip().upper()
+            payload = {col: row[idx] for idx, col in enumerate(_SHADOW_FLOW_COLS)}
+            for j_idx in json_col_indices:
+                j_val = payload[_SHADOW_FLOW_COLS[j_idx]]
+                if isinstance(j_val, str):
+                    try:
+                        payload[_SHADOW_FLOW_COLS[j_idx]] = json.loads(j_val)
+                    except json.JSONDecodeError:
+                        pass
+            payload["occurred_at"] = occ_ts
+            payload["ticker"] = norm_tk
+            yield (ts_utc, prio, norm_tk, channel_name, payload)
+
+    def _iter_merged_chunk(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        lo_utc: datetime | None,
+        win_end: datetime,
+    ) -> Any:
+        if not self.include_shadow_sidecars:
+            return heapq.merge(
+                self._iter_chunk_rest(win_end),
+                self._iter_chunk_index(con, lo_utc, win_end),
+                self._iter_chunk_trades(con, lo_utc, win_end),
+                self._iter_chunk_flow(con, lo_utc, win_end),
+                key=_MERGE_KEY,
+            )
+        return heapq.merge(
+            self._iter_chunk_rest(win_end),
+            self._iter_chunk_shadow_rest(win_end),
+            self._iter_chunk_index(con, lo_utc, win_end),
+            self._iter_chunk_trades(con, lo_utc, win_end),
+            self._iter_chunk_flow(con, lo_utc, win_end),
+            self._iter_chunk_shadow_quotes(win_end),
+            self._iter_chunk_micro_flow_table(
+                con, "ws_flow", "flow_shadow", 14, lo_utc, win_end
+            ),
+            self._iter_chunk_micro_flow_table(
+                con, "rest_flow_gapfill", "flow_gapfill", 15, lo_utc, win_end
+            ),
+            key=_MERGE_KEY,
+        )
+
     def _iter_chunk_index(
         self, con: duckdb.DuckDBPyConnection, lo_utc: datetime | None, hi_utc: datetime
     ) -> Any:
@@ -1091,7 +1710,12 @@ class ParquetReplayFeed:
         if not fl_g:
             return
         hi_naive = _to_naive_utc(hi_utc)
-        ts_expr = "COALESCE(occurred_at, bucket_end_at, bucket_start_at, _received_at)"
+        ts_expr = (
+            f"COALESCE({_safe_ts_col_sql('occurred_at')}, "
+            f"{_safe_ts_col_sql('bucket_end_at')}, "
+            f"{_safe_ts_col_sql('bucket_start_at')}, "
+            f"{_safe_ts_col_sql('_received_at')})"
+        )
         cols = (
             'aggregate_id, kind, occurred_at, bucket_end_at, bucket_start_at, ticker, '
             'contract_symbol, expiration, "right", side, premium_usd, contracts, '
@@ -1186,13 +1810,7 @@ class ParquetReplayFeed:
             win_end = min(target_utc, lo_utc + chunk_delta)
 
         while True:
-            merged = heapq.merge(
-                self._iter_chunk_rest(win_end),
-                self._iter_chunk_index(con, lo_utc, win_end),
-                self._iter_chunk_trades(con, lo_utc, win_end),
-                self._iter_chunk_flow(con, lo_utc, win_end),
-                key=_MERGE_KEY,
-            )
+            merged = self._iter_merged_chunk(con, lo_utc, win_end)
             batch = list(merged)
             if batch:
                 count += len(batch)
@@ -1256,13 +1874,7 @@ class ParquetReplayFeed:
                 win_end = min(final_target, lo_utc + chunk_delta)
 
             while slice_idx < n_targets:
-                merged = heapq.merge(
-                    self._iter_chunk_rest(win_end),
-                    self._iter_chunk_index(con, lo_utc, win_end),
-                    self._iter_chunk_trades(con, lo_utc, win_end),
-                    self._iter_chunk_flow(con, lo_utc, win_end),
-                    key=_MERGE_KEY,
-                )
+                merged = self._iter_merged_chunk(con, lo_utc, win_end)
                 pending: list[tuple[Any, ...]] = []
                 for ev in merged:
                     ev_ts = ev[0]
