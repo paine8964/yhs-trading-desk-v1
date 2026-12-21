@@ -7,6 +7,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -737,3 +738,129 @@ class YhsRestClient:
         )
         assert res.data is not None
         return res.data["data"]
+
+    @staticmethod
+    def _parse_flow_utc(raw: Any) -> datetime | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    async def get_flow_trades_window(
+        self,
+        session_date: str,
+        tickers: tuple[str, ...],
+        start_utc: datetime,
+        end_utc: datetime,
+        *,
+        max_pages: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Paginate /v1/flow/trades descending by occurredAt and filter [start_utc, end_utc]."""
+        norm_start = (
+            start_utc.replace(tzinfo=timezone.utc)
+            if start_utc.tzinfo is None
+            else start_utc.astimezone(timezone.utc)
+        )
+        norm_end = (
+            end_utc.replace(tzinfo=timezone.utc)
+            if end_utc.tzinfo is None
+            else end_utc.astimezone(timezone.utc)
+        )
+        clean_tickers = ",".join(t.strip().upper() for t in tickers if t.strip())
+        matched: list[tuple[datetime, int, dict[str, Any]]] = []
+        cursor: str | None = None
+        pages_fetched = 0
+        seq_idx = 0
+
+        while pages_fetched < max(1, max_pages):
+            params: dict[str, Any] = {
+                "session_date": session_date,
+                "kind": "all",
+                "sort_by": "occurredAt",
+                "direction": "desc",
+                "limit": 25,
+            }
+            if clean_tickers:
+                params["tickers"] = clean_tickers
+            if cursor:
+                params["cursor"] = cursor
+
+            res = await self.request_json("GET", "/v1/flow/trades", params=params)
+            if not res.data:
+                break
+
+            raw_data = res.data.get("data")
+            rows: list[dict[str, Any]] = []
+            if isinstance(raw_data, list):
+                rows = [r for r in raw_data if isinstance(r, dict)]
+            elif isinstance(raw_data, dict):
+                for key in ("trades", "rows", "items", "orders"):
+                    cand = raw_data.get(key)
+                    if isinstance(cand, list):
+                        rows = [r for r in cand if isinstance(r, dict)]
+                        break
+
+            pages_fetched += 1
+            if not rows:
+                break
+
+            reached_before_start = False
+            for row in rows:
+                ts = self._parse_flow_utc(
+                    row.get("occurred_at")
+                    or row.get("bucket_end_at")
+                    or row.get("bucket_start_at")
+                )
+                if ts is None:
+                    continue
+                if ts < norm_start:
+                    reached_before_start = True
+                elif ts <= norm_end:
+                    matched.append((ts, seq_idx, row))
+                    seq_idx += 1
+
+            next_cursor = self._extract_next_cursor(
+                res.data, raw_data if isinstance(raw_data, dict) else {}
+            )
+            if reached_before_start or not next_cursor:
+                break
+            cursor = next_cursor
+
+        matched.sort(key=lambda item: (item[0], -item[1]))
+        return [item[2] for item in matched]
+
+    async def get_risk_free_rates(
+        self, from_date: str, to_date: str, *, symbol: str = "SOFR"
+    ) -> dict[str, Any]:
+        res = await self.request_json(
+            "GET",
+            "/v1/macro/risk-free-rates",
+            params={"symbol": symbol, "from": from_date, "to": to_date},
+        )
+        assert res.data is not None
+        return res.data.get("data", {})
+
+    async def get_dividends(self, ticker: str) -> dict[str, Any]:
+        res = await self.request_json("GET", f"/v1/stocks/dividends/{ticker}")
+        assert res.data is not None
+        return res.data.get("data", {})
+
+    async def get_stock_earnings(self, ticker: str) -> dict[str, Any]:
+        res = await self.request_json(
+            "GET", f"/v1/fundamentals/stock-earnings/{ticker}"
+        )
+        assert res.data is not None
+        return res.data.get("data", {})
+
+    async def get_economic_calendar(self) -> dict[str, Any]:
+        res = await self.request_json("GET", "/v1/market/economic-calendar")
+        assert res.data is not None
+        return res.data.get("data", {})

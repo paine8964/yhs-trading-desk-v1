@@ -15,6 +15,7 @@ from collector.storage import JsonlAppender
 from collector.yhs_rest import RestResult, YhsRestClient
 
 if TYPE_CHECKING:
+    from collector.notifier import DiscordNotifier
     from collector.relay import ThinRelayHub
 
 logger = logging.getLogger(__name__)
@@ -61,10 +62,13 @@ class ProPlusPoller:
         config: CollectorConfig,
         rest_client: YhsRestClient,
         relay: ThinRelayHub | None = None,
+        *,
+        notifier: DiscordNotifier | None = None,
     ) -> None:
         self._config = config
         self._rest = rest_client
         self._relay = relay
+        self._notifier = notifier
 
         self._gex_live_writer = JsonlAppender(
             config.data_dir, "rest_dealer_gex_live", flush_every=1
@@ -235,20 +239,36 @@ class ProPlusPoller:
         if not self._rest.has_quota_headroom(self._config.pro_plus_min_quota_reserve):
             if status == "active":
                 self._channel_status[channel] = "paused_quota"
+                rem = getattr(self._rest, "last_quota_remaining", None)
                 logger.warning(
                     "Pro+ channel %s paused: remaining quota below reserve %d (remaining=%s)",
                     channel,
                     self._config.pro_plus_min_quota_reserve,
-                    getattr(self._rest, "last_quota_remaining", None),
+                    rem,
                 )
+                if self._notifier is not None:
+                    self._notifier.alert(
+                        f"pro_plus_quota:{channel}",
+                        f"Pro+ 通道 {channel} 配额熔断暂停",
+                        f"月度剩余配额 `{rem}` 低于保留线 `{self._config.pro_plus_min_quota_reserve}`，已自动暂停该 Pro+ 轮询。",
+                        level="warning",
+                        fields={"通道": f"`{channel}`", "剩余配额": str(rem)},
+                    )
             return False
         if status == "paused_quota":
             self._channel_status[channel] = "active"
+            rem = getattr(self._rest, "last_quota_remaining", None)
             logger.info(
                 "Pro+ channel %s resumed: quota headroom restored (remaining=%s)",
                 channel,
-                getattr(self._rest, "last_quota_remaining", None),
+                rem,
             )
+            if self._notifier is not None:
+                self._notifier.resolve(
+                    f"pro_plus_quota:{channel}",
+                    f"Pro+ 通道 {channel} 已恢复",
+                    f"月度配额恢复至 `{rem}`，Pro+ 通道重新激活。",
+                )
         return True
 
     def _mark_tier_unavailable(
@@ -262,6 +282,14 @@ class ProPlusPoller:
                 status_code,
                 ticker,
             )
+            if self._notifier is not None:
+                self._notifier.alert(
+                    f"pro_plus_tier:{channel}",
+                    f"Pro+ 通道 {channel} 权限不可用 (HTTP {status_code})",
+                    f"请求 `{ticker}` 返回 HTTP `{status_code}`，已独立关闭 `{channel}` 轮询，不影响主链。",
+                    level="warning",
+                    fields={"通道": f"`{channel}`", "标的": ticker},
+                )
 
     def _record_expirations_from_payload(
         self, ticker: str, payload: dict[str, Any]

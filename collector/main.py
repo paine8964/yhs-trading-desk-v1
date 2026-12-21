@@ -9,7 +9,7 @@ import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Coroutine
 
 from collector.config import (
     CollectorConfig,
@@ -76,6 +76,50 @@ def build_capabilities_snapshot(
     }
 
 
+async def _supervise_task(
+    name: str,
+    coro_factory: Callable[[], Coroutine[Any, Any, None]],
+    stop_event: asyncio.Event,
+    *,
+    notifier: DiscordNotifier | None = None,
+    initial_backoff_sec: float = 2.0,
+) -> None:
+    """Restart a long-lived worker coroutine on unexpected crash with Discord alerting."""
+    backoff_sec = max(0.01, float(initial_backoff_sec))
+    crashes = 0
+    first_run = True
+    while first_run or not stop_event.is_set():
+        first_run = False
+        try:
+            await coro_factory()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if stop_event.is_set():
+                return
+            crashes += 1
+            logger.exception(
+                "Supervised task '%s' crashed (#%d): %s; restarting in %.1fs",
+                name,
+                crashes,
+                exc,
+                backoff_sec,
+            )
+            if notifier is not None:
+                notifier.alert(
+                    f"supervisor_crash:{name}",
+                    f"采集子协程 `{name}` 异常崩溃（已自动拉起）",
+                    f"第 **{crashes}** 次异常退出：`{type(exc).__name__}: {exc}`，将在 `{backoff_sec:.1f}s` 后自动重启。",
+                    level="error",
+                    fields={"子任务": f"`{name}`", "崩溃次数": str(crashes)},
+                )
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=backoff_sec)
+                return
+            except asyncio.TimeoutError:
+                pass
+            backoff_sec = min(backoff_sec * 2.0, 60.0)
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m collector.main",
@@ -288,8 +332,8 @@ async def _run_production(
                 if relay_active
                 else None
             )
-            poller = IntradayPoller(config, rest, relay=relay)
-            pro_plus_poller = ProPlusPoller(config, rest, relay=relay)
+            poller = IntradayPoller(config, rest, relay=relay, **notifier_kw)
+            pro_plus_poller = ProPlusPoller(config, rest, relay=relay, **notifier_kw)
             archiver = EodArchiver(
                 config,
                 rest,
@@ -297,14 +341,46 @@ async def _run_production(
                 **notifier_kw,
             )
             tasks = [
-                asyncio.create_task(poller.run(stop_event), name="intraday-poller"),
                 asyncio.create_task(
-                    pro_plus_poller.run(stop_event), name="pro-plus-poller"
+                    _supervise_task(
+                        "intraday-poller",
+                        lambda: poller.run(stop_event),
+                        stop_event,
+                        notifier=notifier if notifier.enabled else None,
+                    ),
+                    name="intraday-poller",
                 ),
-                asyncio.create_task(archiver.run_scheduler(stop_event), name="eod-archiver"),
+                asyncio.create_task(
+                    _supervise_task(
+                        "pro-plus-poller",
+                        lambda: pro_plus_poller.run(stop_event),
+                        stop_event,
+                        notifier=notifier if notifier.enabled else None,
+                    ),
+                    name="pro-plus-poller",
+                ),
+                asyncio.create_task(
+                    _supervise_task(
+                        "eod-archiver",
+                        lambda: archiver.run_scheduler(stop_event),
+                        stop_event,
+                        notifier=notifier if notifier.enabled else None,
+                    ),
+                    name="eod-archiver",
+                ),
             ]
             if relay is not None:
-                tasks.append(asyncio.create_task(relay.run(stop_event), name="thin-relay"))
+                tasks.append(
+                    asyncio.create_task(
+                        _supervise_task(
+                            "thin-relay",
+                            lambda: relay.run(stop_event),
+                            stop_event,
+                            notifier=notifier if notifier.enabled else None,
+                        ),
+                        name="thin-relay",
+                    )
+                )
             if not rest_only:
                 recorder = DualWsRecorder(
                     config,
@@ -313,7 +389,21 @@ async def _run_production(
                     spot_callback=pro_plus_poller.on_spot_tick,
                     **notifier_kw,
                 )
-                tasks.append(asyncio.create_task(recorder.run(stop_event), name="ws-recorder"))
+                if hasattr(poller, "set_multiplane_chain_callback"):
+                    poller.set_multiplane_chain_callback(
+                        recorder.on_multiplane_chain_snapshot
+                    )
+                tasks.append(
+                    asyncio.create_task(
+                        _supervise_task(
+                            "ws-recorder",
+                            lambda: recorder.run(stop_event),
+                            stop_event,
+                            notifier=notifier if notifier.enabled else None,
+                        ),
+                        name="ws-recorder",
+                    )
+                )
 
             try:
                 await asyncio.gather(*tasks)
@@ -377,8 +467,28 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         logger.info("Interrupted by user.")
         return 0
-    except Exception:
+    except Exception as exc:
         logger.exception("Fatal collector error")
+        if config.discord_webhook_url:
+            async def _send_fatal() -> None:
+                fatal_notifier = DiscordNotifier(
+                    config.discord_webhook_url,
+                    error_mention=config.discord_error_mention,
+                )
+                try:
+                    await fatal_notifier.send_now(
+                        "Dell 采集主进程致命异常退出",
+                        f"主进程发生未捕获致命异常：`{type(exc).__name__}: {exc}`",
+                        level="error",
+                        fields={"交易日": f"`{today_et_str()}`"},
+                    )
+                finally:
+                    await fatal_notifier.close()
+
+            try:
+                asyncio.run(_send_fatal())
+            except Exception:
+                logger.debug("Failed to deliver fatal Discord alert", exc_info=True)
         return 1
 
 
